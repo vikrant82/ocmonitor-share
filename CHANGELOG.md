@@ -5,7 +5,7 @@ All notable changes to OpenCode Monitor will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.1] - 2026-11-29
 
 ### Changed
 - **OpenCode v2 only** — this project now targets OpenCode v2 exclusively; OpenCode v1 and legacy JSON-file storage are unsupported and documentation no longer describes them. Legacy code paths remain but receive no maintenance.
