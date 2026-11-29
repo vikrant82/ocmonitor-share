@@ -47,6 +47,7 @@ class SessionWorkflow(BaseModel):
             output=sum(s.total_tokens.output for s in all_sessions),
             cache_read=sum(s.total_tokens.cache_read for s in all_sessions),
             cache_write=sum(s.total_tokens.cache_write for s in all_sessions),
+            reasoning=sum(s.total_tokens.reasoning for s in all_sessions),
         )
 
     @computed_field

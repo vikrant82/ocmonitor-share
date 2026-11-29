@@ -72,18 +72,27 @@ class DashboardUI:
         agent: Optional[str],
         completed_turn_counts: Optional[Dict[str, int]],
         agent_cache_hits: Dict[str, str],
+        input_counts: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """Format externally validated counts and cumulative agent cache hits."""
+        """Format input estimates separately from completed prompts and cache rates."""
         agent = agent or "main"
         count = (
             "N/A"
             if completed_turn_counts is None
             else f"{completed_turn_counts.get(agent, 0):,}"
         )
+        input_by_agent = input_counts.get("by_agent", {}) if input_counts else {}
+        input_count = (
+            "N/A"
+            if input_counts is None
+            else f"{input_by_agent.get(agent, 0):,}"
+        )
         return (
             f"[metric.label]Completed prompts:[/metric.label] [metric.value]{count}[/metric.value]"
             f" | [metric.label]Cache Hit:[/metric.label] "
             f"[metric.value]{agent_cache_hits.get(agent, 'N/A')}[/metric.value]"
+            f" | [metric.label]Inputs (approx):[/metric.label] "
+            f"[metric.value]{input_count}[/metric.value]"
         )
 
     def _format_cache_hit(self, tokens: TokenUsage) -> str:
@@ -92,10 +101,7 @@ class DashboardUI:
         Input excludes cached tokens; output is not part of the prompt. A zero
         prompt denominator is unavailable rather than a measured zero hit rate.
         """
-        prompt_tokens = tokens.input + tokens.cache_read + tokens.cache_write
-        if prompt_tokens == 0:
-            return "N/A"
-        return f"{100 * tokens.cache_read / prompt_tokens:.1f}%"
+        return tokens.format_cache_hit()
 
     def _agent_cache_hits(self, sessions: List[SessionData]) -> Dict[str, str]:
         """Aggregate cumulative prompt usage by interaction agent across models.
@@ -283,14 +289,30 @@ class DashboardUI:
         )
 
     def create_token_panel(
-        self, session: SessionData, recent_file: Optional[Any] = None
+        self,
+        session: SessionData,
+        recent_file: Optional[Any] = None,
+        input_counts: Optional[Dict[str, Any]] = None,
     ) -> Panel:
         """Render session token counts and cumulative prompt-cache hit rate.
 
         Recent usage never replaces the cumulative rate. Rendering is read-only
         and uses validated session tokens without I/O or additional errors.
+        ``input_counts`` is independent estimated workflow input data; ``None``
+        visibly renders N/A, and its total/unattributed values are never inferred
+        from token totals. The method is synchronous and has no shared-state needs.
         """
         session_tokens = session.total_tokens
+        input_total = "N/A" if input_counts is None else f"{input_counts['total']:,}"
+        unattributed = (
+            "N/A" if input_counts is None else f"{input_counts['unattributed']:,}"
+        )
+        input_summary = (
+            f"\n[metric.label]Workflow inputs (approx):[/metric.label] "
+            f"[metric.value]{input_total}[/metric.value] total  "
+            f"[metric.label]Unattributed:[/metric.label] "
+            f"[metric.value]{unattributed}[/metric.value]"
+        ) if input_counts is None else ""
 
         # Create compact horizontal layout
         if recent_file:
@@ -307,6 +329,7 @@ class DashboardUI:
                 f"[metric.label]Cache R:[/metric.label] [metric.value]{session_tokens.cache_read:,}[/metric.value]\n"
                 f"[metric.label]Total:[/metric.label] [metric.tokens]{session_tokens.total:,}[/metric.tokens]    "
                 f"[metric.label]Cache Hit:[/metric.label] [metric.value]{self._format_cache_hit(session_tokens)}[/metric.value]"
+                f"{input_summary}"
             )
         else:
             token_text = (
@@ -317,6 +340,7 @@ class DashboardUI:
                 f"[metric.label]Cache R:[/metric.label] [metric.value]{session_tokens.cache_read:,}[/metric.value]\n"
                 f"[metric.label]Total:[/metric.label] [metric.tokens]{session_tokens.total:,}[/metric.tokens]    "
                 f"[metric.label]Cache Hit:[/metric.label] [metric.value]{self._format_cache_hit(session_tokens)}[/metric.value]"
+                f"{input_summary}"
             )
 
         return Panel(
@@ -367,6 +391,9 @@ class DashboardUI:
         per_model_output_rates: Optional[Dict[str, float]] = None,
         per_model_context: Optional[Dict[str, Dict[str, Any]]] = None,
         completed_turn_counts: Optional[Dict[str, int]] = None,
+        input_counts: Optional[Dict[str, Any]] = None,
+        *,
+        model_breakdown: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Panel:
         """Create agent/model usage rows with cumulative per-agent metrics.
 
@@ -381,7 +408,8 @@ class DashboardUI:
         Rendering is read-only and adds no I/O, error paths or synchronization
         requirements.
         """
-        model_breakdown = session.get_agent_model_breakdown(pricing_data)
+        if model_breakdown is None:
+            model_breakdown = session.get_agent_model_breakdown(pricing_data)
         agent_cache_hits = self._agent_cache_hits([session])
         per_model_output_rates = per_model_output_rates or {}
         per_model_context = per_model_context or {}
@@ -420,7 +448,7 @@ class DashboardUI:
 
             model_lines.append(
                 f"[metric.label]{model_name}[/metric.label]\n"
-                f"  └─ {self._format_agent_metrics(agent_name, completed_turn_counts, agent_cache_hits)}\n"
+                f"  └─ {self._format_agent_metrics(agent_name, completed_turn_counts, agent_cache_hits, input_counts)}\n"
                 f"  └─ Tokens: [metric.value]{stats['tokens'].total:,}[/metric.value] tok "
                 f"(In: [metric.value]{stats['tokens'].input:,}[/metric.value] | "
                 f"Out: [metric.value]{stats['tokens'].output:,}[/metric.value] | "
@@ -585,10 +613,13 @@ class DashboardUI:
         session: SessionData,
         pricing_data: Dict[str, Any],
         quota: Optional[Decimal] = None,
+        *,
+        total_cost: Optional[Decimal] = None,
     ) -> Panel:
         """Create combined status panel with Cost + Session Time."""
         # --- Cost section ---
-        total_cost = session.calculate_total_cost(pricing_data)
+        if total_cost is None:
+            total_cost = session.calculate_total_cost(pricing_data)
 
         if quota:
             percentage = min(100, float(total_cost / quota) * 100)
@@ -647,10 +678,13 @@ class DashboardUI:
         workflow: SessionWorkflow,
         pricing_data: Dict[str, Any],
         quota: Optional[Decimal] = None,
+        *,
+        total_cost: Optional[Decimal] = None,
     ) -> Panel:
         """Create combined status panel with Workflow Cost + Workflow Time."""
         # --- Cost section ---
-        total_cost = workflow.calculate_total_cost(pricing_data)
+        if total_cost is None:
+            total_cost = workflow.calculate_total_cost(pricing_data)
 
         if quota:
             percentage = min(100, float(total_cost / quota) * 100)
@@ -810,6 +844,7 @@ class DashboardUI:
         output_rate: Optional[float] = None,
         completed_turn_counts: Optional[Dict[str, int]] = None,
         agent_cache_hits: Optional[Dict[str, str]] = None,
+        input_counts: Optional[Dict[str, Any]] = None,
     ) -> Panel:
         """Create a panel showing tool usage for a single model.
 
@@ -819,7 +854,8 @@ class DashboardUI:
         hits are supplied cumulative agent rates across all models/sessions,
         using cache_read / (input + cache_read + cache_write), not output or
         tool tokens, with N/A for no prompt usage. Rendering is read-only with no new
-        I/O errors or synchronization requirements.
+        I/O errors or synchronization requirements. ``input_counts`` is separate
+        approximate input data; None is N/A and missing agent keys are zero.
 
         Args:
             model_tool_usage: ModelToolUsage containing model name and tool stats
@@ -834,6 +870,7 @@ class DashboardUI:
             output_rate: Optional output rate (tok/sec) for this model
             completed_turn_counts: Optional validated per-agent prompt counts
             agent_cache_hits: Optional formatted cumulative per-agent cache rates
+            input_counts: Optional approximate input counts by agent
 
         Returns:
             Panel with tool usage information for this model
@@ -848,7 +885,10 @@ class DashboardUI:
         tool_stats = model_tool_usage.tool_stats[:max_tools]
 
         lines = [self._format_agent_metrics(
-            model_tool_usage.agent_name, completed_turn_counts, agent_cache_hits or {}
+            model_tool_usage.agent_name,
+            completed_turn_counts,
+            agent_cache_hits or {},
+            input_counts,
         )]
 
         if model_tokens is not None:
@@ -939,6 +979,7 @@ class DashboardUI:
         per_model_context: Optional[Dict[str, Dict[str, Any]]] = None,
         completed_turn_counts: Optional[Dict[str, int]] = None,
         agent_cache_hits: Optional[Dict[str, str]] = None,
+        input_counts: Optional[Dict[str, Any]] = None,
     ) -> Layout:
         """Create a 2-column grid layout for per-model tool panels.
 
@@ -947,6 +988,9 @@ class DashboardUI:
         None means N/A and missing keys mean zero. Cache rates are cumulative
         across all models/sessions, not tool usage. This read-only renderer adds
         no I/O errors or synchronization requirements.
+
+        Approximate input-message counts are passed independently from completed
+        prompt counts; None is N/A and missing per-agent entries are zero.
 
         Args:
             tool_stats_by_model: List of ModelToolUsage (one per model)
@@ -1171,6 +1215,7 @@ class DashboardUI:
                     output_rate=output_rate,
                     completed_turn_counts=completed_turn_counts,
                     agent_cache_hits=agent_cache_hits,
+                    input_counts=input_counts,
                 )
             )
 
@@ -1199,6 +1244,7 @@ class DashboardUI:
                     output_rate=output_rate,
                     completed_turn_counts=completed_turn_counts,
                     agent_cache_hits=agent_cache_hits,
+                    input_counts=input_counts,
                 )
             )
 
@@ -1227,6 +1273,28 @@ class DashboardUI:
 
         return Layout(outer_panel)
 
+    def create_input_summary_panel(self, input_counts: Dict[str, Any]) -> Panel:
+        """Show estimated inputs once across all attributed agents.
+
+        The per-agent counts are workflow totals rather than per-model values;
+        keeping them together with the independent total/unattributed counts
+        prevents model or tool card repetition from looking additive.
+        Rendering is read-only and performs no I/O.
+        """
+        by_agent = input_counts.get("by_agent", {})
+        agent_counts = " | ".join(
+            f"{escape(str(agent))}: {count:,}"
+            for agent, count in by_agent.items()
+        ) or "none"
+        return Panel(
+            "[metric.label]Workflow inputs (approx):[/metric.label] "
+            f"{input_counts['total']:,} total  "
+            f"[metric.label]Unattributed:[/metric.label] {input_counts['unattributed']:,}  "
+            "[metric.label]By agent (not per model):[/metric.label] "
+            f"{agent_counts}",
+            border_style="dashboard.border",
+        )
+
     def create_dashboard_layout(
         self,
         session: SessionData,
@@ -1241,6 +1309,7 @@ class DashboardUI:
         controls_hint: Optional[str] = None,
         burn_rate: float = 0.0,
         completed_turn_counts: Optional[Dict[str, int]] = None,
+        input_counts: Optional[Dict[str, Any]] = None,
     ) -> Layout:
         """Create the complete dashboard layout.
 
@@ -1249,9 +1318,16 @@ class DashboardUI:
         zero. Counts are database-validated completed stored prompts excluding
         known synthetic prompts; the layout never derives counts from interactions.
 
+        ``input_counts`` is a separate approximate-input summary from SQLite;
+        its per-agent values are shown as estimates and its total/unattributed
+        values remain visible even when no model rows are available.
+
         Cumulative cache hits are displayed for the session or entire workflow;
         per-agent totals remain visible when tools replace model panels. The
-        layout is read-only and adds no I/O or synchronization requirements.
+        multi-model grid includes cards for any unrepresented agent/model pairs
+        (such as tool-less subagents, keepalive, and DCP side calls) sorted by
+        cost descending. The layout is read-only and adds no I/O or
+        synchronization requirements.
         """
         layout = Layout()
 
@@ -1263,77 +1339,90 @@ class DashboardUI:
         last_activity_seconds = self._recent_activity_seconds(recent_file)
         activity_indicator = self._format_activity_indicator(last_activity_seconds)
 
+        # Determine which tool display to use based on model count
+        by_model = tool_stats_by_model or []
+        use_grid = len(by_model) > 1
+
+        # Compute agent/model breakdown and aggregate cost once per render pass
+        is_multi_session_workflow = bool(workflow and workflow.has_sub_agents)
+        if is_multi_session_workflow:
+            from collections import defaultdict
+
+            agg_breakdown: Dict[str, Dict[str, Any]] = defaultdict(
+                lambda: {
+                    "tokens": TokenUsage(),
+                    "files": 0,
+                    "cost": Decimal("0.0"),
+                }
+            )
+            assert workflow is not None
+            for sess in workflow.all_sessions:
+                sess_breakdown = sess.get_agent_model_breakdown(pricing_data)
+                for model, stats in sess_breakdown.items():
+                    model_tokens = stats["tokens"]
+                    agg_breakdown[model]["tokens"].input += model_tokens.input
+                    agg_breakdown[model]["tokens"].output += model_tokens.output
+                    agg_breakdown[model]["tokens"].reasoning += model_tokens.reasoning
+                    agg_breakdown[model]["tokens"].cache_read += model_tokens.cache_read
+                    agg_breakdown[model]["tokens"].cache_write += model_tokens.cache_write
+                    agg_breakdown[model]["files"] += stats.get("files", 0)
+                    agg_breakdown[model]["cost"] += stats["cost"]
+            model_breakdown: Dict[str, Dict[str, Any]] = dict(agg_breakdown)
+        else:
+            model_breakdown = session.get_agent_model_breakdown(pricing_data)
+
+        precomputed_total_cost = sum(
+            (stats["cost"] for stats in model_breakdown.values()), Decimal("0.0")
+        )
+
         # Use workflow data if available, otherwise use session data
-        if workflow and workflow.has_sub_agents:
-            # Create panels using workflow totals
+        model_panel: Optional[Panel] = None
+        if is_multi_session_workflow:
+            assert workflow is not None
             header = self.create_header(
                 session, workflow, activity_indicator=activity_indicator
             )
-            token_panel = self.create_workflow_token_panel(workflow, recent_file)
+            token_panel = self.create_workflow_token_panel(
+                workflow, recent_file, input_counts
+            )
             status_panel = self.create_workflow_status_panel(
-                workflow, pricing_data, quota
+                workflow, pricing_data, quota, total_cost=precomputed_total_cost
             )
-            model_panel = self.create_workflow_model_panel(
-                workflow,
-                pricing_data,
-                per_model_output_rates,
-                per_model_context,
-                completed_turn_counts,
-            )
+            if not use_grid:
+                model_panel = self.create_workflow_model_panel(
+                    workflow,
+                    pricing_data,
+                    per_model_output_rates,
+                    per_model_context,
+                    completed_turn_counts,
+                    input_counts,
+                    model_data=model_breakdown,
+                )
         else:
-            # Create panels using single session data
             header = self.create_header(
                 session, activity_indicator=activity_indicator
             )
-            token_panel = self.create_token_panel(session, recent_file)
-            status_panel = self.create_status_panel(session, pricing_data, quota)
-            model_panel = self.create_model_panel(
-                session,
-                pricing_data,
-                per_model_output_rates,
-                per_model_context,
-                completed_turn_counts,
+            token_panel = self.create_token_panel(
+                session, recent_file, input_counts
             )
+            status_panel = self.create_status_panel(
+                session, pricing_data, quota, total_cost=precomputed_total_cost
+            )
+            if not use_grid:
+                model_panel = self.create_model_panel(
+                    session,
+                    pricing_data,
+                    per_model_output_rates,
+                    per_model_context,
+                    completed_turn_counts,
+                    input_counts,
+                    model_breakdown=model_breakdown,
+                )
 
         recent_file_panel = self.create_recent_file_panel(recent_file)
         burn_rate_panel = self.create_burn_rate_panel(
             burn_rate, per_model_output_rates
         )
-
-        # Determine which tool display to use based on model count
-        by_model = tool_stats_by_model or []
-        use_grid = len(by_model) > 1
-
-        # Build model breakdown data for passing to tool grid panels
-        model_breakdown: Optional[Dict[str, Dict[str, Any]]] = None
-        if use_grid:
-            if workflow and workflow.has_sub_agents:
-                from collections import defaultdict
-
-                model_breakdown = defaultdict(
-                    lambda: {
-                        "tokens": TokenUsage(),
-                        "files": 0,
-                        "cost": Decimal("0.0"),
-                    }
-                )
-                for sess in workflow.all_sessions:
-                    sess_breakdown = sess.get_agent_model_breakdown(pricing_data)
-                    for model, stats in sess_breakdown.items():
-                        model_tokens = stats["tokens"]
-                        model_breakdown[model]["tokens"].input += model_tokens.input
-                        model_breakdown[model]["tokens"].output += model_tokens.output
-                        model_breakdown[model][
-                            "tokens"
-                        ].cache_read += model_tokens.cache_read
-                        model_breakdown[model][
-                            "tokens"
-                        ].cache_write += model_tokens.cache_write
-                        model_breakdown[model]["files"] += stats.get("files", 0)
-                        model_breakdown[model]["cost"] += stats["cost"]
-                model_breakdown = dict(model_breakdown)
-            else:
-                model_breakdown = session.get_agent_model_breakdown(pricing_data)
 
         # Initialize variables
         tool_grid_panel: Optional[Layout] = None
@@ -1342,14 +1431,42 @@ class DashboardUI:
         tool_ratio = 2
 
         if use_grid:
+            grid_models = list(by_model)
+            represented_pairs = {
+                (
+                    model_usage.agent_name or "main",
+                    model_usage.model_name.split("/", 1)[-1],
+                )
+                for model_usage in grid_models
+            }
+            for model_key, stats in model_breakdown.items():
+                agent_name, model_part = self._split_agent_model_key(model_key)
+                if not agent_name and isinstance(stats, dict):
+                    agent_name = stats.get("agent")
+                if agent_name not in ("keepalive", "dcp"):
+                    continue
+
+                bare_model = model_part.split("/", 1)[-1]
+                pair = (agent_name, bare_model)
+                if pair not in represented_pairs:
+                    grid_models.append(
+                        ModelToolUsage(
+                            model_name=model_part,
+                            agent_name=agent_name,
+                            tool_stats=[],
+                        )
+                    )
+                    represented_pairs.add(pair)
+
             tool_grid_panel = self.create_tool_grid_panel(
-                by_model,
+                grid_models,
                 model_breakdown=model_breakdown,
                 per_model_output_rates=per_model_output_rates,
                 per_model_context=per_model_context,
                 completed_turn_counts=completed_turn_counts,
+                input_counts=input_counts,
                 agent_cache_hits=self._agent_cache_hits(
-                    workflow.all_sessions if workflow and workflow.has_sub_agents else [session]
+                    workflow.all_sessions if is_multi_session_workflow and workflow else [session]
                 ),
             )
             model_ratio = 2
@@ -1360,29 +1477,47 @@ class DashboardUI:
                 flat_tool_stats = by_model[0].tool_stats
             tool_panel = self.create_tool_panel(flat_tool_stats)
 
+        input_summary_panel = (
+            self.create_input_summary_panel(input_counts)
+            if input_counts is not None
+            else None
+        )
+        metrics_size = 16 if input_summary_panel is not None else 12
+        if input_summary_panel is not None and controls_hint:
+            # Keep the persistent controls row visible on a 24-line terminal.
+            metrics_size = 14
+        metrics_content_size = (
+            metrics_size - 4 if input_summary_panel is not None else metrics_size
+        )
+
         # 3-4 section layout: Header, Metrics, Models+Tools, optional Controls (bottom)
         if controls_hint:
             controls_panel = self.create_controls_panel(controls_hint)
             layout.split_column(
                 Layout(header, size=3),  # Compact header
-                Layout(
-                    name="metrics", size=12
-                ),  # Tokens + Status + Recent (single row)
-                Layout(name="models_tools", minimum_size=4),  # Model + Tool breakdown
+                Layout(name="metrics", size=metrics_size),
+                Layout(name="models_tools", minimum_size=4),
                 Layout(controls_panel, size=3),  # Persistent keybind visibility
             )
         else:
             layout.split_column(
                 Layout(header, size=3),  # Compact header
-                Layout(
-                    name="metrics", size=12
-                ),  # Tokens + Status + Recent (single row)
-                Layout(name="models_tools", minimum_size=4),  # Model + Tool breakdown
+                Layout(name="metrics", size=metrics_size),
+                Layout(name="models_tools", minimum_size=4),
             )
+
+        if input_summary_panel is not None:
+            layout["metrics"].split_column(
+                Layout(name="metric_details", size=metrics_content_size),
+                Layout(input_summary_panel, size=4),
+            )
+            metrics_layout = layout["metrics"]["metric_details"]
+        else:
+            metrics_layout = layout["metrics"]
 
         # Metrics section: 4-column layout
         # (Tokens 40% | Status 20% | Output Rate 20% | Recent 20%)
-        layout["metrics"].split_row(
+        metrics_layout.split_row(
             Layout(token_panel, ratio=2),  # token data (most content)
             Layout(status_panel, ratio=1),  # cost + time combined
             Layout(burn_rate_panel, ratio=1),  # live output tok/s
@@ -1448,14 +1583,29 @@ class DashboardUI:
         return table
 
     def create_workflow_token_panel(
-        self, workflow: SessionWorkflow, recent_file: Optional[Any] = None
+        self,
+        workflow: SessionWorkflow,
+        recent_file: Optional[Any] = None,
+        input_counts: Optional[Dict[str, Any]] = None,
     ) -> Panel:
         """Render workflow token counts and aggregate prompt-cache hit rate.
 
         The rate uses totals across sessions, never averages or recent usage.
+        ``input_counts`` separately provides estimated input-message counts;
+        missing values are displayed as N/A rather than inferred from tokens.
         Rendering is read-only with no I/O or additional error paths.
         """
         workflow_tokens = workflow.total_tokens
+        input_total = "N/A" if input_counts is None else f"{input_counts['total']:,}"
+        unattributed = (
+            "N/A" if input_counts is None else f"{input_counts['unattributed']:,}"
+        )
+        input_summary = (
+            f"\n[metric.label]Workflow inputs (approx):[/metric.label] "
+            f"[metric.value]{input_total}[/metric.value] total  "
+            f"[metric.label]Unattributed:[/metric.label] "
+            f"[metric.value]{unattributed}[/metric.value]"
+        ) if input_counts is None else ""
 
         # Create compact horizontal layout showing workflow totals
         if recent_file:
@@ -1472,6 +1622,7 @@ class DashboardUI:
                 f"[metric.label]Cache R:[/metric.label] [metric.value]{workflow_tokens.cache_read:,}[/metric.value]\n"
                 f"[metric.label]Total:[/metric.label] [metric.tokens]{workflow_tokens.total:,}[/metric.tokens]    "
                 f"[metric.label]Cache Hit:[/metric.label] [metric.value]{self._format_cache_hit(workflow_tokens)}[/metric.value]"
+                f"{input_summary}"
             )
         else:
             token_text = (
@@ -1482,6 +1633,7 @@ class DashboardUI:
                 f"[metric.label]Cache R:[/metric.label] [metric.value]{workflow_tokens.cache_read:,}[/metric.value]\n"
                 f"[metric.label]Total:[/metric.label] [metric.tokens]{workflow_tokens.total:,}[/metric.tokens]    "
                 f"[metric.label]Cache Hit:[/metric.label] [metric.value]{self._format_cache_hit(workflow_tokens)}[/metric.value]"
+                f"{input_summary}"
             )
 
         return Panel(
@@ -1532,6 +1684,9 @@ class DashboardUI:
         per_model_output_rates: Optional[Dict[str, float]] = None,
         per_model_context: Optional[Dict[str, Dict[str, Any]]] = None,
         completed_turn_counts: Optional[Dict[str, int]] = None,
+        input_counts: Optional[Dict[str, Any]] = None,
+        *,
+        model_data: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Panel:
         """Create model usage panel for workflow.
 
@@ -1548,27 +1703,32 @@ class DashboardUI:
         independent of pricing: cache_read / (input + cache_read + cache_write),
         excluding output, to one decimal percent or N/A for no prompt usage.
         Rendering is read-only and adds no I/O errors or synchronization requirements.
+        ``input_counts`` is independent approximate-input data: None is N/A and
+        missing agent keys are zero, never inferred from workflow token totals.
         """
         from collections import defaultdict
 
         per_model_output_rates = per_model_output_rates or {}
         per_model_context = per_model_context or {}
 
-        # Aggregate model stats across all sessions
-        model_data: Dict[str, Dict[str, Any]] = defaultdict(
-            lambda: {"tokens": TokenUsage(), "files": 0, "cost": Decimal("0.0")}
-        )
+        if model_data is None:
+            # Aggregate model stats across all sessions
+            agg_model_data: Dict[str, Dict[str, Any]] = defaultdict(
+                lambda: {"tokens": TokenUsage(), "files": 0, "cost": Decimal("0.0")}
+            )
 
-        for session in workflow.all_sessions:
-            model_breakdown = session.get_agent_model_breakdown(pricing_data)
-            for model, stats in model_breakdown.items():
-                model_tokens = stats["tokens"]
-                model_data[model]["tokens"].input += model_tokens.input
-                model_data[model]["tokens"].output += model_tokens.output
-                model_data[model]["tokens"].cache_read += model_tokens.cache_read
-                model_data[model]["tokens"].cache_write += model_tokens.cache_write
-                model_data[model]["files"] += stats.get("files", 0)
-                model_data[model]["cost"] += stats["cost"]
+            for session in workflow.all_sessions:
+                model_breakdown = session.get_agent_model_breakdown(pricing_data)
+                for model, stats in model_breakdown.items():
+                    model_tokens = stats["tokens"]
+                    agg_model_data[model]["tokens"].input += model_tokens.input
+                    agg_model_data[model]["tokens"].output += model_tokens.output
+                    agg_model_data[model]["tokens"].reasoning += model_tokens.reasoning
+                    agg_model_data[model]["tokens"].cache_read += model_tokens.cache_read
+                    agg_model_data[model]["tokens"].cache_write += model_tokens.cache_write
+                    agg_model_data[model]["files"] += stats.get("files", 0)
+                    agg_model_data[model]["cost"] += stats["cost"]
+            model_data = agg_model_data
 
         agent_cache_hits = self._agent_cache_hits(workflow.all_sessions)
 
@@ -1628,7 +1788,7 @@ class DashboardUI:
 
             model_lines.append(
                 f"[metric.label]{model_name}[/metric.label]\n"
-                f"  └─ {self._format_agent_metrics(agent_name, completed_turn_counts, agent_cache_hits)}\n"
+                f"  └─ {self._format_agent_metrics(agent_name, completed_turn_counts, agent_cache_hits, input_counts)}\n"
                 f"  └─ Tokens: [metric.value]{token_usage.total:,}[/metric.value] tok "
                 f"([metric.label]In:[/metric.label] [metric.value]{token_usage.input:,}[/metric.value] | "
                 f"[metric.label]Out:[/metric.label] [metric.value]{token_usage.output:,}[/metric.value] | "

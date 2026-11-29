@@ -5,9 +5,43 @@ All notable changes to OpenCode Monitor will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.5] - Unreleased
+## [1.1.0] - 2026-11-29
+
+This release rolls up the previously unreleased 1.0.5 work (provider-aware pricing, below) with OpenCode v2 support, a local web session visualizer, and a substantially expanded live dashboard. The in-code version was 1.0.4 and never tagged; 1.1.0 supersedes both 1.0.4 and 1.0.5.
+
+### 🕸️ Web Session Visualizer (new, optional `[web]` extra)
+
+#### Added
+- **`ocmonitor web` command** — local FastAPI server with a React/xyflow swimlane timeline of root sessions, sub-agents, and peers. Options: `--host`, `--port` (default 8765), `--session`, `--poll-ms` (live polling, min 250 ms), `--no-open`, `--db`, plus overrides for the agent-pair and Antigravity brain directories
+- **`ocmonitor.web` package** — graph builder, SQLite poller, session detail, and Antigravity transcript ingestion; the prebuilt frontend is shipped as package data (`web/static/**`)
+- **`web` install extra** (`pip install "opencode-monitor[web]"`) and `fastapi`/`uvicorn`/`httpx` in the `dev` extra
+- `frontend/` source (Vite + React + TypeScript) and `SESSION_VISUALIZER_SPEC.md`
+
+### 🆕 OpenCode v2 Support
+
+#### Added
+- **OpenCode v2 SQLite schema support** in `SQLiteProcessor`, with regression coverage in `tests/unit/test_sqlite_v2_support.py`
+- **Keepalive v2 replay ledgers** and **DCP side-call v1 ledgers** loaded as synthetic interactions so cache keepalives and DCP side calls are attributed to the owning session
+- **Context-tiered pricing** — `ModelPricingTier`/`ModelTierCondition` config models and tier extraction from models.dev cost data, so rates resolve by context size; explicit zero rates are preserved
+- Expanded `models.json` pricing coverage; config gains `opencode_storage_dir` and `database_file` path settings
+
+### 📊 Live Dashboard
+
+#### Added
+- `live --session <id>` to open a specific workflow, `--last N` to limit the picker, `--exclude TEXT` (repeatable) and an eval-harness filter for the picker
+- Per-agent model panes, richer token details, per-model burn-rate breakdown, activity indicators, and cache hit rates in agent sections
+- Auto-refreshing recent turns with cache-miss highlighting; scoped live loading and agent-turn filtering
+- `-b` short flag for `--breakdown`; the root `ocmonitor` command now shows help when run without arguments
+
+#### Changed
+- Daily/weekly/monthly analytics attribute usage and cost to interaction dates
+
+#### Fixed
+- Model breakdown export now maps `display_model`; `--last` limit preserved during n/p navigation in pinned live mode; recent workflows shown in the live picker
 
 ### 🌐 Provider-Aware Model Pricing
+
+*(Originally drafted as 1.0.5.)*
 
 OpenCode stores both `providerID` and `modelID` per interaction. This release surfaces the provider throughout OCMonitor's output and aligns `models.json` keys with the same `provider/modelID` format, enabling accurate per-provider pricing.
 

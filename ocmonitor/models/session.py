@@ -1,24 +1,82 @@
 """Session data models for OpenCode Monitor."""
 
 from datetime import datetime
-from typing import List, Optional, Dict, Any, Literal
+from typing import List, Optional, Dict, Any, Literal, Tuple
 from pathlib import Path
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pydantic import BaseModel, Field, computed_field, field_validator, ConfigDict
 
 
 class TokenUsage(BaseModel):
-    """Model for token usage data."""
+    """Model for token usage data.
+
+    Invariants:
+        - ``input``, ``output``, ``cache_write``, ``cache_read``, and ``reasoning``
+          are non-negative integers.
+        - ``reasoning`` is excluded from ``model_dump()`` and ``total`` so serialized
+          JSON/CSV outputs and visible token totals preserve their existing contract
+          while cost recalculation bills ``output + reasoning`` at the output rate.
+    """
     input: int = Field(default=0, ge=0)
     output: int = Field(default=0, ge=0)
     cache_write: int = Field(default=0, ge=0)
     cache_read: int = Field(default=0, ge=0)
+    reasoning: int = Field(default=0, ge=0, exclude=True)
 
     @computed_field
     @property
     def total(self) -> int:
-        """Calculate total tokens."""
+        """Calculate total tokens across visible four-bucket fields."""
         return self.input + self.output + self.cache_write + self.cache_read
+
+    @property
+    def prompt_tokens(self) -> int:
+        """Return non-serialized prompt token total (input + cache_read + cache_write).
+
+        Invariants & Threading:
+            - Excludes ``output`` and ``reasoning`` tokens.
+            - Non-negative integer derived from immutable/validated counters; safe for
+              concurrent read access and never raises.
+        """
+        return self.input + self.cache_read + self.cache_write
+
+    @property
+    def cache_hit_percentage(self) -> Optional[float]:
+        """Return non-serialized prompt-cache hit percentage, or None when prompt_tokens == 0.
+
+        Invariants & Error Behavior:
+            - Computes ``100.0 * cache_read / prompt_tokens`` in ``[0.0, 100.0]``.
+            - Returns ``None`` instead of raising ``ZeroDivisionError`` when ``prompt_tokens == 0``.
+            - Pure read-only calculation safe across threads.
+        """
+        prompt = self.prompt_tokens
+        if prompt == 0:
+            return None
+        return 100.0 * self.cache_read / prompt
+
+    def format_cache_hit(self) -> str:
+        """Format prompt-cache hit percentage to one decimal place or ``"N/A"``.
+
+        Invariants & Error Behavior:
+            - Returns ``"N/A"`` when ``prompt_tokens == 0`` (unavailable denominator).
+            - Returns ``"{pct:.1f}%"`` otherwise; pure read-only helper that never raises.
+        """
+        pct = self.cache_hit_percentage
+        if pct is None:
+            return "N/A"
+        return f"{pct:.1f}%"
+
+    def __add__(self, other: "TokenUsage") -> "TokenUsage":
+        """Return a new TokenUsage summing all five token counters, including reasoning."""
+        if not isinstance(other, TokenUsage):
+            return NotImplemented
+        return TokenUsage(
+            input=self.input + other.input,
+            output=self.output + other.output,
+            cache_write=self.cache_write + other.cache_write,
+            cache_read=self.cache_read + other.cache_read,
+            reasoning=self.reasoning + other.reasoning,
+        )
 
 
 class TimeData(BaseModel):
@@ -114,11 +172,33 @@ class InteractionFile(BaseModel):
                 and self.time_data.duration_ms is not None
                 and self.time_data.duration_ms > 0)
 
+    @staticmethod
+    def _resolve_pricing_rates(
+        pricing: Any, context_tokens: int
+    ) -> Tuple[Decimal, Decimal, Decimal, Decimal]:
+        """Resolve active (input, output, cache_write, cache_read) rates for context size."""
+        if hasattr(pricing, "resolve_rates"):
+            return pricing.resolve_rates(context_tokens)
+        return (
+            Decimal(str(pricing.input)),
+            Decimal(str(pricing.output)),
+            Decimal(str(pricing.cache_write)),
+            Decimal(str(pricing.cache_read)),
+        )
+
+    def _is_exact_github_copilot_provider(self) -> bool:
+        """Return True only when this interaction's provider is explicitly github-copilot."""
+        if self.provider_id is not None and self.provider_id.strip():
+            return self.provider_id.strip().lower() == "github-copilot"
+        raw_model = (self.model_id or "").strip().lower()
+        return raw_model.startswith("github-copilot/")
+
     def _calculate_cost_from_tokens(self, pricing_data: Dict[str, Any]) -> Decimal:
         """Calculate cost from token usage using pricing data.
 
         Delegates provider-aware lookup fallback logic to
-        FileProcessor.lookup_pricing.
+        FileProcessor.lookup_pricing and applies effective context-tier rates
+        where ``context_tokens = input + cache_read + cache_write``.
 
         Args:
             pricing_data: Dictionary of model pricing information
@@ -136,23 +216,30 @@ class InteractionFile(BaseModel):
         if pricing is None:
             return Decimal('0.0')
 
-        cost = Decimal('0.0')
-
-        # Convert to cost per million tokens
         million = Decimal('1000000')
+        context_tokens = (
+            self.tokens.input + self.tokens.cache_read + self.tokens.cache_write
+        )
+        input_rate, output_rate, cache_write_rate, cache_read_rate = (
+            self._resolve_pricing_rates(pricing, context_tokens)
+        )
 
-        cost += (Decimal(self.tokens.input) / million) * Decimal(str(pricing.input))
-        cost += (Decimal(self.tokens.output) / million) * Decimal(str(pricing.output))
-        cost += (Decimal(self.tokens.cache_write) / million) * Decimal(str(pricing.cache_write))
-        cost += (Decimal(self.tokens.cache_read) / million) * Decimal(str(pricing.cache_read))
-
-        return cost
+        return (
+            Decimal(self.tokens.input) * input_rate
+            + Decimal(self.tokens.output + self.tokens.reasoning) * output_rate
+            + Decimal(self.tokens.cache_write) * cache_write_rate
+            + Decimal(self.tokens.cache_read) * cache_read_rate
+        ) / million
 
     def calculate_cost(self, pricing_data: Dict[str, Any], force_recalculate: bool = False) -> Decimal:
         """Calculate cost for this interaction with flexible model name matching.
 
-        Uses OpenCode's stored cost when available unless force_recalculate is True.
-        Falls back to local pricing calculation when stored cost is not available.
+        Uses OpenCode's valid positive stored cost when available unless
+        ``force_recalculate`` is True, except when a ``github-copilot`` message
+        provably omitted a positive ``cache_write`` fee (stored cost matches the
+        active-tier subtotal without ``cache_write`` within ``1e-9``). Falls back
+        to local token pricing calculation when stored cost is missing, zero, or
+        not a valid positive number.
 
         Args:
             pricing_data: Dictionary of model pricing information
@@ -163,8 +250,51 @@ class InteractionFile(BaseModel):
         """
         if not force_recalculate:
             stored_cost = self.raw_data.get('cost')
-            if stored_cost is not None and stored_cost > 0:
-                return Decimal(str(stored_cost))
+            if stored_cost is not None and not isinstance(stored_cost, bool):
+                try:
+                    stored_dec = Decimal(str(stored_cost))
+                except (InvalidOperation, ValueError, TypeError, ArithmeticError):
+                    stored_dec = None
+
+                if stored_dec is not None and stored_dec.is_finite() and stored_dec > Decimal('0'):
+                    if (
+                        self._is_exact_github_copilot_provider()
+                        and self.tokens.cache_write > 0
+                        and pricing_data
+                    ):
+                        from ..utils.file_utils import FileProcessor
+
+                        same_provider_pricing = FileProcessor.lookup_same_provider_pricing(
+                            pricing_data,
+                            model_id=self.model_id,
+                            provider_id="github-copilot",
+                        )
+                        if same_provider_pricing is not None:
+                            million = Decimal('1000000')
+                            context_tokens = (
+                                self.tokens.input
+                                + self.tokens.cache_read
+                                + self.tokens.cache_write
+                            )
+                            input_rate, output_rate, write_rate, read_rate = (
+                                self._resolve_pricing_rates(
+                                    same_provider_pricing, context_tokens
+                                )
+                            )
+                            if write_rate > Decimal('0'):
+                                subtotal_without_write = (
+                                    Decimal(self.tokens.input) * input_rate
+                                    + Decimal(self.tokens.output + self.tokens.reasoning)
+                                    * output_rate
+                                    + Decimal(self.tokens.cache_read) * read_rate
+                                ) / million
+                                if abs(stored_dec - subtotal_without_write) <= Decimal('1e-9'):
+                                    return (
+                                        stored_dec
+                                        + (Decimal(self.tokens.cache_write) * write_rate)
+                                        / million
+                                    )
+                    return stored_dec
 
         return self._calculate_cost_from_tokens(pricing_data)
 
@@ -207,6 +337,7 @@ class SessionData(BaseModel):
         for file in self.files:
             total.input += file.tokens.input
             total.output += file.tokens.output
+            total.reasoning += file.tokens.reasoning
             total.cache_write += file.tokens.cache_write
             total.cache_read += file.tokens.cache_read
         return total
@@ -289,6 +420,7 @@ class SessionData(BaseModel):
             for file in model_files:
                 model_tokens.input += file.tokens.input
                 model_tokens.output += file.tokens.output
+                model_tokens.reasoning += file.tokens.reasoning
                 model_tokens.cache_write += file.tokens.cache_write
                 model_tokens.cache_read += file.tokens.cache_read
                 model_cost += file.calculate_cost(pricing_data, force_recalculate)
@@ -339,6 +471,7 @@ class SessionData(BaseModel):
             tokens = stats['tokens']
             tokens.input += file.tokens.input
             tokens.output += file.tokens.output
+            tokens.reasoning += file.tokens.reasoning
             tokens.cache_write += file.tokens.cache_write
             tokens.cache_read += file.tokens.cache_read
             stats['files'] += 1

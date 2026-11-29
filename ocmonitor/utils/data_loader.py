@@ -360,19 +360,23 @@ class DataLoader:
         return []
 
     def get_model_detail(
-        self, model_name: str, pricing_data: Dict
+        self, model_name: str, pricing_data: Dict, force_recalculate: bool = False
     ) -> Optional[ModelDetailStats]:
         """Get detailed statistics for a single model.
 
         Args:
             model_name: Exact model name to query
             pricing_data: Model pricing information
+            force_recalculate: If True, ignore stored costs and recalculate from pricing data
 
         Returns:
             ModelDetailStats object or None
         """
         if self.sqlite_available:
             return SQLiteProcessor.get_model_detail_stats(
-                model_name, pricing_data, self._resolved_db_path
+                model_name,
+                pricing_data,
+                self._resolved_db_path,
+                force_recalculate=force_recalculate,
             )
         return None

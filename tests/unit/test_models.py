@@ -35,6 +35,60 @@ class TestTokenUsage:
         tokens = TokenUsage(input=0, output=0, cache_write=0, cache_read=0)
         assert tokens.total == 0
 
+    def test_prompt_tokens_sums_input_and_cache_excluding_output_and_reasoning(self):
+        """Prompt tokens include input, cache_read, and cache_write only."""
+        tokens = TokenUsage(
+            input=120,
+            output=500,
+            reasoning=250,
+            cache_read=300,
+            cache_write=80,
+        )
+        assert tokens.prompt_tokens == 500
+
+    @pytest.mark.parametrize(
+        "usage, expected_pct, expected_text",
+        [
+            (
+                {"input": 20, "cache_read": 60, "cache_write": 20, "output": 900, "reasoning": 300},
+                60.0,
+                "60.0%",
+            ),
+            ({"input": 80, "cache_write": 20, "output": 500}, 0.0, "0.0%"),
+            ({"cache_read": 250, "output": 500}, 100.0, "100.0%"),
+            ({"input": 2, "cache_read": 1}, 100.0 / 3.0, "33.3%"),
+            ({"output": 500, "reasoning": 200}, None, "N/A"),
+            ({}, None, "N/A"),
+        ],
+    )
+    def test_cache_hit_percentage_and_formatting_across_boundaries(
+        self, usage, expected_pct, expected_text
+    ):
+        """Cache hit helpers distinguish measured rates, 0%, 100%, and zero-prompt N/A."""
+        tokens = TokenUsage(**usage)
+        if expected_pct is None:
+            assert tokens.cache_hit_percentage is None
+        else:
+            assert tokens.cache_hit_percentage == pytest.approx(expected_pct)
+        assert tokens.format_cache_hit() == expected_text
+
+    def test_cache_hit_helpers_are_excluded_from_serialization(self):
+        """Non-computed properties must not alter model_dump or JSON serialization."""
+        import json
+
+        tokens = TokenUsage(
+            input=100, output=50, reasoning=25, cache_write=30, cache_read=70
+        )
+        expected = {
+            "input": 100,
+            "output": 50,
+            "cache_write": 30,
+            "cache_read": 70,
+            "total": 250,
+        }
+        assert tokens.model_dump() == expected
+        assert json.loads(tokens.model_dump_json()) == expected
+
 
 class TestTimeData:
     """Tests for TimeData model."""
@@ -1501,3 +1555,620 @@ class TestInteractionDateAttribution:
 
         assert len(filtered) == 1
         assert len(filtered[0].files) == 2
+
+
+class TestReasoningTokensAndCostRecalculation:
+    """Behavior tests for V2 reasoning token ingestion, cost recalculation, and serialization guard."""
+
+    def _pricing(self):
+        return {
+            "anthropic/claude-sonnet-4-5": ModelPricing(
+                input=Decimal("3.0"),
+                output=Decimal("15.0"),
+                cacheWrite=Decimal("3.75"),
+                cacheRead=Decimal("0.30"),
+                contextWindow=200000,
+                sessionQuota=Decimal("10.0"),
+            )
+        }
+
+    def test_file_ingestion_and_recalculation_charges_reasoning_at_output_rate_without_serializing_reasoning(
+        self, tmp_path
+    ):
+        import json
+        from ocmonitor.utils.file_utils import FileProcessor
+
+        msg_file = tmp_path / "msg_v2.json"
+        msg_file.write_text(
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "model": {"providerID": "anthropic", "id": "claude-sonnet-4-5"},
+                    "cost": 0.025,
+                    "tokens": {
+                        "input": 1000,
+                        "output": 300,
+                        "reasoning": 200,
+                        "cache": {"read": 500, "write": 100},
+                    },
+                    "time": {"created": 1000, "completed": 2000},
+                    "finish": "stop",
+                }
+            )
+        )
+
+        interaction = FileProcessor.parse_interaction_file(msg_file, "ses_1")
+        assert interaction is not None
+        assert interaction.tokens.input == 1000
+        assert interaction.tokens.output == 300
+        assert interaction.tokens.reasoning == 200
+        assert interaction.tokens.cache_read == 500
+        assert interaction.tokens.cache_write == 100
+        assert interaction.tokens.total == 1900
+        assert interaction.tokens.model_dump() == {
+            "input": 1000,
+            "output": 300,
+            "cache_write": 100,
+            "cache_read": 500,
+            "total": 1900,
+        }
+
+        pricing = self._pricing()
+        # Positive stored cost is used when force_recalculate=False
+        assert interaction.calculate_cost(pricing, force_recalculate=False) == Decimal("0.025")
+        # Recalculated cost bills (output 300 + reasoning 200) at $15/1M:
+        # (1000*3 + 500*15 + 500*0.30 + 100*3.75) / 1_000_000 = 0.011025
+        assert interaction.calculate_cost(pricing, force_recalculate=True) == Decimal("0.011025")
+
+        session = SessionData(session_id="ses_1", session_path=tmp_path, files=[interaction])
+        assert session.total_tokens.reasoning == 200
+        assert session.total_tokens.model_dump() == {
+            "input": 1000,
+            "output": 300,
+            "cache_write": 100,
+            "cache_read": 500,
+            "total": 1900,
+        }
+        assert (interaction.tokens + TokenUsage(input=10, output=5, reasoning=30)).reasoning == 230
+
+    def test_legacy_message_without_reasoning_keeps_four_bucket_cost(self, tmp_path):
+        import json
+        from ocmonitor.utils.file_utils import FileProcessor
+
+        msg_file = tmp_path / "msg_v1.json"
+        msg_file.write_text(
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "modelID": "claude-sonnet-4-5",
+                    "providerID": "anthropic",
+                    "tokens": {
+                        "input": 1000,
+                        "output": 300,
+                        "cache": {"read": 500, "write": 100},
+                    },
+                }
+            )
+        )
+
+        interaction = FileProcessor.parse_interaction_file(msg_file, "ses_legacy")
+        assert interaction is not None
+        assert interaction.tokens.reasoning == 0
+        # (1000*3 + 300*15 + 500*0.30 + 100*3.75) / 1_000_000 = 0.008025
+        assert interaction.calculate_cost(self._pricing(), force_recalculate=False) == Decimal("0.008025")
+
+
+class TestCopilotWriteOmissionAndContextTierPricing:
+    """Tests for Copilot cache_write omission correction and context-tier rate selection."""
+
+    def test_sampled_copilot_opus_5_5_write_omission_is_corrected_without_mutating_raw_data(
+        self, tmp_path
+    ):
+        from ocmonitor.config import ConfigManager
+
+        pricing = ConfigManager().load_pricing_data(no_remote=True)
+        f = tmp_path / "copilot_opus.json"
+        f.write_text("{}")
+
+        raw_payload = {"cost": 0.010636}
+        interaction = InteractionFile(
+            file_path=f,
+            session_id="ses_copilot",
+            model_id="claude-opus-5.5",
+            provider_id="github-copilot",
+            tokens=TokenUsage(
+                input=4,
+                output=427,
+                reasoning=104,
+                cache_read=0,
+                cache_write=125978,
+            ),
+            raw_data=raw_payload,
+        )
+
+        # Subtotal without write = (4*4 + (427+104)*20 + 0*0.20) / 1M = 0.010636
+        # Write fee = 125978 * 5 / 1M = 0.629890 -> corrected = 0.640526
+        first = interaction.calculate_cost(pricing, force_recalculate=False)
+        second = interaction.calculate_cost(pricing, force_recalculate=False)
+        recalculated = interaction.calculate_cost(pricing, force_recalculate=True)
+
+        assert first == Decimal("0.640526")
+        assert second == Decimal("0.640526")
+        assert recalculated == Decimal("0.640526")
+        assert interaction.raw_data["cost"] == 0.010636
+
+    def test_full_or_unmatched_or_invalid_costs_are_never_heuristically_adjusted(
+        self, tmp_path
+    ):
+        from ocmonitor.config import ConfigManager
+
+        pricing = ConfigManager().load_pricing_data(no_remote=True)
+        f = tmp_path / "copilot_cases.json"
+        f.write_text("{}")
+        tokens = TokenUsage(
+            input=4,
+            output=427,
+            reasoning=104,
+            cache_read=0,
+            cache_write=125978,
+        )
+
+        # Already full stored cost (.640526) stays .640526
+        full_inter = InteractionFile(
+            file_path=f,
+            session_id="ses_copilot",
+            model_id="claude-opus-5.5",
+            provider_id="github-copilot",
+            tokens=tokens,
+            raw_data={"cost": 0.640526},
+        )
+        assert full_inter.calculate_cost(pricing) == Decimal("0.640526")
+
+        # Unmatched / discounted positive stored cost (< full, != subtotal) stays unchanged
+        discounted_inter = InteractionFile(
+            file_path=f,
+            session_id="ses_copilot",
+            model_id="claude-opus-5.5",
+            provider_id="github-copilot",
+            tokens=tokens,
+            raw_data={"cost": 0.005},
+        )
+        assert discounted_inter.calculate_cost(pricing) == Decimal("0.005")
+
+        # Unknown Copilot model positive stored cost stays unchanged
+        unknown_inter = InteractionFile(
+            file_path=f,
+            session_id="ses_copilot",
+            model_id="unknown-copilot-model",
+            provider_id="github-copilot",
+            tokens=tokens,
+            raw_data={"cost": 0.010636},
+        )
+        assert unknown_inter.calculate_cost(pricing) == Decimal("0.010636")
+
+        # Negative / invalid / boolean stored costs do not crash or apply heuristic write addition
+        for bad_cost in (-0.010636, "not-a-number", True, float("nan")):
+            bad_inter = InteractionFile(
+                file_path=f,
+                session_id="ses_copilot",
+                model_id="unknown-copilot-model",
+                provider_id="github-copilot",
+                tokens=tokens,
+                raw_data={"cost": bad_cost},
+            )
+            assert bad_inter.calculate_cost(pricing) == Decimal("0.0")
+
+    def test_cross_provider_fallback_cannot_trigger_copilot_write_correction(
+        self, tmp_path
+    ):
+        f = tmp_path / "cross_prov.json"
+        f.write_text("{}")
+        tokens = TokenUsage(
+            input=4,
+            output=427,
+            reasoning=104,
+            cache_read=0,
+            cache_write=125978,
+        )
+
+        # Only anthropic and bare pricing exist; no github-copilot/claude-opus-5.5 entry
+        non_copilot_pricing = {
+            "anthropic/claude-opus-5.5": ModelPricing(
+                input=Decimal("4.0"),
+                output=Decimal("20.0"),
+                cacheWrite=Decimal("5.0"),
+                cacheRead=Decimal("0.20"),
+                contextWindow=1000000,
+                sessionQuota=Decimal("5.0"),
+            ),
+            "claude-opus-5.5": ModelPricing(
+                input=Decimal("4.0"),
+                output=Decimal("20.0"),
+                cacheWrite=Decimal("5.0"),
+                cacheRead=Decimal("0.20"),
+                contextWindow=1000000,
+                sessionQuota=Decimal("5.0"),
+            ),
+        }
+        copilot_inter = InteractionFile(
+            file_path=f,
+            session_id="ses_1",
+            model_id="claude-opus-5.5",
+            provider_id="github-copilot",
+            tokens=tokens,
+            raw_data={"cost": 0.010636},
+        )
+        assert copilot_inter.calculate_cost(non_copilot_pricing) == Decimal("0.010636")
+
+        # Non-copilot provider with github-copilot pricing present must not trigger correction
+        copilot_only_pricing = {
+            "github-copilot/claude-opus-5.5": non_copilot_pricing[
+                "anthropic/claude-opus-5.5"
+            ]
+        }
+        for prov in ("anthropic", None):
+            other_inter = InteractionFile(
+                file_path=f,
+                session_id="ses_1",
+                model_id="claude-opus-5.5",
+                provider_id=prov,
+                tokens=tokens,
+                raw_data={"cost": 0.010636},
+            )
+            assert other_inter.calculate_cost(copilot_only_pricing) == Decimal(
+                "0.010636"
+            )
+
+    def test_context_tier_exact_threshold_and_plus_one_across_providers_and_free_models(
+        self, tmp_path
+    ):
+        from ocmonitor.config import ConfigManager
+
+        pricing = ConfigManager().load_pricing_data(no_remote=True)
+        f = tmp_path / "tier_test.json"
+        f.write_text("{}")
+
+        # 1. github-copilot/claude-haiku-5.5: threshold 100,000
+        # Base: .1 / .5 / read .01 / write .125; >100k: .5 / 2.5 / read .05 / write .625
+        # Output + reasoning (50,000) must NOT push context_tokens (100,000) over threshold
+        haiku_at_threshold = InteractionFile(
+            file_path=f,
+            session_id="ses_t",
+            model_id="claude-haiku-5.5",
+            provider_id="github-copilot",
+            tokens=TokenUsage(
+                input=50000,
+                cache_read=30000,
+                cache_write=20000,
+                output=40000,
+                reasoning=10000,
+            ),
+            raw_data={"cost": 0},
+        )
+        # (50000*0.1 + 50000*0.5 + 30000*0.01 + 20000*0.125) / 1M = (5000 + 25000 + 300 + 2500)/1M = 0.0328
+        assert haiku_at_threshold.calculate_cost(pricing) == Decimal("0.0328")
+
+        haiku_over_threshold = InteractionFile(
+            file_path=f,
+            session_id="ses_t",
+            model_id="claude-haiku-5.5",
+            provider_id="github-copilot",
+            tokens=TokenUsage(
+                input=50001,
+                cache_read=30000,
+                cache_write=20000,
+                output=40000,
+                reasoning=10000,
+            ),
+            raw_data={"cost": 0},
+        )
+        # (50001*0.5 + 50000*2.5 + 30000*0.05 + 20000*0.625) / 1M = (25000.5 + 125000 + 1500 + 12500)/1M = 0.1640005
+        assert haiku_over_threshold.calculate_cost(pricing) == Decimal("0.1640005")
+
+        # 2. github-copilot/gpt-6.1-sol: threshold 272,000
+        # Base: 2 / 10 / read 0.1 / write 2.5; >272k: 4 / 15 / read 0.2 / write 5
+        sol_at_272k = InteractionFile(
+            file_path=f,
+            session_id="ses_t",
+            model_id="gpt-6.1-sol",
+            provider_id="github-copilot",
+            tokens=TokenUsage(
+                input=200000, cache_read=72000, cache_write=0, output=1000
+            ),
+            raw_data={"cost": 0},
+        )
+        # (200000*2 + 1000*10 + 72000*0.1) / 1M = (400000 + 10000 + 7200)/1M = 0.4172
+        assert sol_at_272k.calculate_cost(pricing) == Decimal("0.4172")
+
+        sol_over_272k = InteractionFile(
+            file_path=f,
+            session_id="ses_t",
+            model_id="gpt-6.1-sol",
+            provider_id="github-copilot",
+            tokens=TokenUsage(
+                input=200001, cache_read=72000, cache_write=0, output=1000
+            ),
+            raw_data={"cost": 0},
+        )
+        # (200001*4 + 1000*15 + 72000*0.2) / 1M = (800004 + 15000 + 14400)/1M = 0.829404
+        assert sol_over_272k.calculate_cost(pricing) == Decimal("0.829404")
+
+        # 3. Provider-specific threshold: gpt-5.6-luna at 250,000 context tokens
+        # github-copilot threshold is 200,000 (tier: 0.4/1.8/0.04/0.5) vs openai threshold 272,000 (base: 0.2/1.2/0.02/0)
+        copilot_luna = InteractionFile(
+            file_path=f,
+            session_id="ses_t",
+            model_id="gpt-5.6-luna",
+            provider_id="github-copilot",
+            tokens=TokenUsage(input=250000, output=1000),
+            raw_data={"cost": 0},
+        )
+        openai_luna = InteractionFile(
+            file_path=f,
+            session_id="ses_t",
+            model_id="gpt-5.6-luna",
+            provider_id="openai",
+            tokens=TokenUsage(input=250000, output=1000),
+            raw_data={"cost": 0},
+        )
+        assert copilot_luna.calculate_cost(pricing) == Decimal("0.1018")
+        assert openai_luna.calculate_cost(pricing) == Decimal("0.0512")
+
+        # 4. Known free models remain 0
+        for free_prov, free_mod in (
+            ("opencode", "big-pickle"),
+            ("xai", "grok-code-fast-1"),
+            ("openai", "gpt-5-nano"),
+        ):
+            free_inter = InteractionFile(
+                file_path=f,
+                session_id="ses_free",
+                model_id=free_mod,
+                provider_id=free_prov,
+                tokens=TokenUsage(input=50000, output=10000, cache_write=5000),
+                raw_data={"cost": 0},
+            )
+            assert free_inter.calculate_cost(pricing) == Decimal("0.0")
+
+
+class TestAggregateReasoningPreservation:
+    """Tests that workflow, daily/weekly/monthly, model/project breakdown, and session summary aggregates preserve internal reasoning without altering serialized token keys."""
+
+    def test_workflow_and_analytics_aggregates_preserve_reasoning_and_serialized_token_schema(
+        self, tmp_path
+    ):
+        from ocmonitor.models.analytics import TimeframeAnalyzer
+        from ocmonitor.models.workflow import SessionWorkflow
+        from ocmonitor.services.session_analyzer import SessionAnalyzer
+
+        f1 = tmp_path / "m1.json"
+        f2 = tmp_path / "m2.json"
+        f1.write_text("{}")
+        f2.write_text("{}")
+
+        day_ts = int(datetime(2026, 6, 10, 12, 0, 0).timestamp() * 1000)
+
+        inter_main = InteractionFile(
+            file_path=f1,
+            session_id="ses_main",
+            model_id="claude-sonnet-4.5",
+            provider_id="anthropic",
+            tokens=TokenUsage(
+                input=1000, output=300, reasoning=150, cache_read=200, cache_write=50
+            ),
+            time_data=TimeData(created=day_ts, completed=day_ts + 1000),
+            project_path="/workspace/proj_a",
+            raw_data={"cost": 0},
+        )
+        inter_sub = InteractionFile(
+            file_path=f2,
+            session_id="ses_sub",
+            model_id="claude-sonnet-4.5",
+            provider_id="anthropic",
+            tokens=TokenUsage(
+                input=500, output=100, reasoning=75, cache_read=100, cache_write=25
+            ),
+            time_data=TimeData(created=day_ts + 2000, completed=day_ts + 3000),
+            project_path="/workspace/proj_a",
+            raw_data={"cost": 0},
+        )
+
+        main_session = SessionData(
+            session_id="ses_main",
+            session_path=tmp_path,
+            files=[inter_main],
+        )
+        sub_session = SessionData(
+            session_id="ses_sub",
+            session_path=tmp_path,
+            parent_id="ses_main",
+            is_sub_agent=True,
+            files=[inter_sub],
+        )
+        sessions = [main_session, sub_session]
+
+        expected_dump = {
+            "input": 1500,
+            "output": 400,
+            "cache_write": 75,
+            "cache_read": 300,
+            "total": 2275,
+        }
+
+        # 1. SessionWorkflow.total_tokens
+        workflow = SessionWorkflow(
+            workflow_id="ses_main",
+            main_session=main_session,
+            sub_agent_sessions=[sub_session],
+        )
+        assert workflow.total_tokens.reasoning == 225
+        assert workflow.total_tokens.model_dump() == expected_dump
+
+        # 2. DailyUsage / WeeklyUsage / MonthlyUsage
+        daily = TimeframeAnalyzer.create_daily_breakdown(sessions)
+        assert len(daily) == 1
+        assert daily[0].total_tokens.reasoning == 225
+        assert daily[0].total_tokens.model_dump() == expected_dump
+
+        weekly = TimeframeAnalyzer.create_weekly_breakdown(daily)
+        assert len(weekly) == 1
+        assert weekly[0].total_tokens.reasoning == 225
+        assert weekly[0].total_tokens.model_dump() == expected_dump
+
+        monthly = TimeframeAnalyzer.create_monthly_breakdown(weekly)
+        assert len(monthly) == 1
+        assert monthly[0].total_tokens.reasoning == 225
+        assert monthly[0].total_tokens.model_dump() == expected_dump
+
+        # 3. ModelBreakdownReport (per-model and report total_tokens) & ProjectBreakdownReport
+        pricing = {
+            "anthropic/claude-sonnet-4.5": ModelPricing(
+                input=Decimal("3.0"),
+                output=Decimal("15.0"),
+                cacheWrite=Decimal("3.75"),
+                cacheRead=Decimal("0.30"),
+                contextWindow=200000,
+                sessionQuota=Decimal("10.0"),
+            )
+        }
+        model_report = TimeframeAnalyzer.create_model_breakdown(sessions, pricing)
+        assert len(model_report.model_stats) == 1
+        assert model_report.model_stats[0].total_tokens.reasoning == 225
+        assert model_report.model_stats[0].total_tokens.model_dump() == expected_dump
+        assert model_report.total_tokens.reasoning == 225
+        assert model_report.total_tokens.model_dump() == expected_dump
+
+        project_report = TimeframeAnalyzer.create_project_breakdown(sessions, pricing)
+        assert len(project_report.project_stats) == 1
+        assert project_report.project_stats[0].total_tokens.reasoning == 225
+        assert project_report.total_tokens.reasoning == 225
+        assert project_report.total_tokens.model_dump() == expected_dump
+
+        # 4. SessionAnalyzer.get_sessions_summary
+        analyzer = SessionAnalyzer(pricing_data=pricing)
+        summary = analyzer.get_sessions_summary(sessions)
+        assert summary["total_tokens"].reasoning == 225
+        assert summary["total_tokens"].model_dump() == expected_dump
+
+
+class TestModelBreakdownTotalSessions:
+    """Tests for deduplicated total_sessions on ModelBreakdownReport."""
+
+    def test_create_model_breakdown_deduplicates_multi_model_sessions(self, tmp_path):
+        """A session using two models increments each model row but counts once in report.total_sessions."""
+        from ocmonitor.models.analytics import TimeframeAnalyzer
+
+        f1 = tmp_path / "s1_a.json"
+        f2 = tmp_path / "s1_b.json"
+        f3 = tmp_path / "s2_a.json"
+        for f in (f1, f2, f3):
+            f.write_text("{}")
+
+        ses_1 = SessionData(
+            session_id="ses_1",
+            session_path=tmp_path,
+            files=[
+                InteractionFile(
+                    file_path=f1,
+                    session_id="ses_1",
+                    provider_id="anthropic",
+                    model_id="claude-sonnet-4.5",
+                    tokens=TokenUsage(input=100, cache_read=300),
+                    raw_data={"cost": 0.50},
+                ),
+                InteractionFile(
+                    file_path=f2,
+                    session_id="ses_1",
+                    provider_id="openai",
+                    model_id="gpt-4o",
+                    tokens=TokenUsage(input=200),
+                    raw_data={"cost": 0.25},
+                ),
+            ],
+        )
+        ses_2 = SessionData(
+            session_id="ses_2",
+            session_path=tmp_path,
+            files=[
+                InteractionFile(
+                    file_path=f3,
+                    session_id="ses_2",
+                    provider_id="anthropic",
+                    model_id="claude-sonnet-4.5",
+                    tokens=TokenUsage(input=50, cache_read=50),
+                    raw_data={"cost": 0.30},
+                )
+            ],
+        )
+
+        report = TimeframeAnalyzer.create_model_breakdown([ses_1, ses_2], pricing_data={})
+
+        by_model = {m.display_model: m.total_sessions for m in report.model_stats}
+        assert by_model == {"anthropic/claude-sonnet-4.5": 2, "openai/gpt-4o": 1}
+        assert report.total_sessions == 2
+
+    def test_create_model_breakdown_counts_only_date_matched_sessions(self, tmp_path):
+        """Out-of-window and empty sessions are excluded from report.total_sessions."""
+        from ocmonitor.models.analytics import TimeframeAnalyzer
+
+        in_ts = int(datetime(2026, 6, 5, 10, 0, 0).timestamp() * 1000)
+        out_ts = int(datetime(2026, 5, 1, 10, 0, 0).timestamp() * 1000)
+        f_in = tmp_path / "in.json"
+        f_out = tmp_path / "out.json"
+        f_in.write_text("{}")
+        f_out.write_text("{}")
+
+        ses_in = SessionData(
+            session_id="ses_in",
+            session_path=tmp_path,
+            files=[
+                InteractionFile(
+                    file_path=f_in,
+                    session_id="ses_in",
+                    model_id="model-a",
+                    tokens=TokenUsage(input=100),
+                    time_data=TimeData(created=in_ts),
+                )
+            ],
+        )
+        ses_out = SessionData(
+            session_id="ses_out",
+            session_path=tmp_path,
+            files=[
+                InteractionFile(
+                    file_path=f_out,
+                    session_id="ses_out",
+                    model_id="model-a",
+                    tokens=TokenUsage(input=100),
+                    time_data=TimeData(created=out_ts),
+                )
+            ],
+        )
+        ses_empty = SessionData(session_id="ses_empty", session_path=tmp_path, files=[])
+
+        report = TimeframeAnalyzer.create_model_breakdown(
+            [ses_in, ses_out, ses_empty],
+            pricing_data={},
+            start_date=date(2026, 6, 1),
+            end_date=date(2026, 6, 10),
+        )
+        assert report.total_sessions == 1
+
+        empty_report = TimeframeAnalyzer.create_model_breakdown(
+            [ses_out, ses_empty],
+            pricing_data={},
+            start_date=date(2026, 6, 1),
+            end_date=date(2026, 6, 10),
+        )
+        assert empty_report.total_sessions == 0
+
+    def test_model_breakdown_report_defaults_total_sessions_to_none(self):
+        """Direct ModelBreakdownReport construction keeps total_sessions optional."""
+        from ocmonitor.models.analytics import ModelBreakdownReport
+
+        report = ModelBreakdownReport(timeframe="all")
+        assert report.total_sessions is None
+
+
+
+

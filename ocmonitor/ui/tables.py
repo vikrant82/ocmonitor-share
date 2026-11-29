@@ -45,6 +45,16 @@ class TableFormatter:
         percentage = (value / total) * 100
         return f"{percentage:.1f}%"
 
+    def format_cache_hit(self, tokens: TokenUsage) -> str:
+        """Format prompt-cache hit percentage from a TokenUsage instance.
+
+        Invariants & Error Behavior:
+            - Delegates to ``tokens.format_cache_hit()``, returning ``"N/A"`` when
+              prompt tokens equal zero and ``"{pct:.1f}%"`` otherwise.
+            - Pure read-only helper safe across threads; never raises on zero totals.
+        """
+        return tokens.format_cache_hit()
+
     def get_cost_color(self, cost: Decimal, quota: Optional[Decimal] = None) -> str:
         """Get color for cost based on quota using semantic theme tags."""
         return ColorFormatter.get_cost_color(cost, quota, default_style="table.row.main")
@@ -341,8 +351,23 @@ class TableFormatter:
 
         return table
 
-    def create_model_breakdown_table(self, model_stats: List[ModelUsageStats]) -> Table:
-        """Create a table for model usage breakdown using semantic theme styles."""
+    def create_model_breakdown_table(
+        self,
+        model_stats: List[ModelUsageStats],
+        total_sessions: Optional[int] = None,
+    ) -> Table:
+        """Create a table for model usage breakdown using semantic theme styles.
+
+        Args:
+            model_stats: Per-model aggregated usage statistics.
+            total_sessions: Optional deduplicated session count across all models
+                in the report. Renders ``""`` in the ``TOTALS`` row when ``None``.
+
+        Returns:
+            Rich Table containing per-model rows, ``Cache Hit`` rates, and a
+            cumulative ``TOTALS`` footer row. Pure read-only formatter that does
+            not mutate input models.
+        """
         table = Table(
             title="Model Usage Breakdown",
             show_header=True,
@@ -360,13 +385,18 @@ class TableFormatter:
         table.add_column("Cache Write", justify="right", style="table.row.tokens")
         table.add_column("Cache Read", justify="right", style="table.row.tokens")
         table.add_column("Total Tokens", justify="right", style="table.row.tokens")
+        table.add_column("Cache Hit", justify="right", style="table.row.tokens")
         table.add_column("Cost", justify="right", style="table.row.cost")
         table.add_column("Cost %", justify="right", style="table.row.cost")
         table.add_column("Speed", justify="right", style="table.row.time")
 
-        total_cost = sum(stat.total_cost for stat in model_stats)
+        total_cost = sum((stat.total_cost for stat in model_stats), Decimal("0.0"))
+        total_interactions = 0
+        total_tokens = TokenUsage()
 
         for stat in model_stats:
+            total_interactions += stat.total_interactions
+            total_tokens = total_tokens + stat.total_tokens
             cost_percentage = self.format_percentage(float(stat.total_cost), float(total_cost))
             cost_color = self.get_cost_color(stat.total_cost)
 
@@ -389,10 +419,36 @@ class TableFormatter:
                 self.format_number(stat.total_tokens.cache_write),
                 self.format_number(stat.total_tokens.cache_read),
                 self.format_number(stat.total_tokens.total),
+                self.format_cache_hit(stat.total_tokens),
                 Text(self.format_currency(stat.total_cost), style=cost_color),
                 Text(cost_percentage, style=cost_color),
                 speed_text
             )
+
+        table.add_section()
+        sessions_footer = (
+            ""
+            if total_sessions is None
+            else Text(self.format_number(total_sessions), style="status.success")
+        )
+        table.add_row(
+            Text("TOTALS", style="table.footer"),
+            "",
+            sessions_footer,
+            Text(self.format_number(total_interactions), style="status.success"),
+            Text(self.format_number(total_tokens.input), style="table.row.tokens"),
+            Text(self.format_number(total_tokens.output), style="table.row.tokens"),
+            Text(self.format_number(total_tokens.cache_write), style="table.row.tokens"),
+            Text(self.format_number(total_tokens.cache_read), style="table.row.tokens"),
+            Text(self.format_number(total_tokens.total), style="table.row.tokens"),
+            Text(self.format_cache_hit(total_tokens), style="table.row.tokens"),
+            Text(self.format_currency(total_cost), style="table.row.cost"),
+            Text(
+                self.format_percentage(float(total_cost), float(total_cost)),
+                style="table.row.cost",
+            ),
+            "",
+        )
 
         return table
 
@@ -632,6 +688,7 @@ class TableFormatter:
         lines.append(f"[metric.label]Output Tokens[/metric.label]   [metric.tokens]{self.format_number(stats.total_tokens.output)}[/metric.tokens]")
         lines.append(f"[metric.label]Cache Read[/metric.label]      [metric.tokens]{self.format_number(stats.total_tokens.cache_read)}[/metric.tokens]")
         lines.append(f"[metric.label]Cache Write[/metric.label]     [metric.tokens]{self.format_number(stats.total_tokens.cache_write)}[/metric.tokens]")
+        lines.append(f"[metric.label]Cache Hit[/metric.label]       [metric.tokens]{self.format_cache_hit(stats.total_tokens)}[/metric.tokens]")
         lines.append("")
 
         # Cost info

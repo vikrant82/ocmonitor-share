@@ -113,6 +113,7 @@ class SessionAnalyzer:
             session_tokens = session.total_tokens
             total_tokens.input += session_tokens.input
             total_tokens.output += session_tokens.output
+            total_tokens.reasoning += session_tokens.reasoning
             total_tokens.cache_write += session_tokens.cache_write
             total_tokens.cache_read += session_tokens.cache_read
 
@@ -473,13 +474,18 @@ class SessionAnalyzer:
         """
         return self._data_loader.find_matching_models(query)
 
-    def get_model_detail(self, model_name: str) -> Optional[ModelDetailStats]:
+    def get_model_detail(
+        self, model_name: str, force_recalculate: bool = False
+    ) -> Optional[ModelDetailStats]:
         """Get detailed statistics for a single model.
 
         Args:
             model_name: Exact model name to query
+            force_recalculate: If True, ignore stored costs and recalculate from pricing data
 
         Returns:
             ModelDetailStats object or None
         """
-        return self._data_loader.get_model_detail(model_name, self.pricing_data)
+        return self._data_loader.get_model_detail(
+            model_name, self.pricing_data, force_recalculate=force_recalculate
+        )

@@ -1,10 +1,11 @@
 """Report generation service for OpenCode Monitor."""
 
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Dict, List, Optional
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
 
 from ..models.analytics import (
     DailyUsage,
@@ -13,7 +14,7 @@ from ..models.analytics import (
     ProjectBreakdownReport,
     WeeklyUsage,
 )
-from ..models.session import SessionData
+from ..models.session import SessionData, TokenUsage
 from ..services.session_analyzer import SessionAnalyzer
 from ..services.session_grouper import SessionGrouper
 from ..ui.tables import TableFormatter
@@ -46,6 +47,21 @@ class ReportGenerator:
         if self.currency_converter:
             return self.currency_converter.format(amount)
         return f"${amount:.2f}"
+
+    @staticmethod
+    def _fmt_tokens_per_dollar(tokens: int, cost: Decimal) -> str:
+        """Format average tokens per USD dollar as a comma-separated integer or ``"N/A"``.
+
+        Invariants & Error Behavior:
+            - Returns ``"N/A"`` when ``cost <= 0`` (unavailable or zero-cost denominator).
+            - Divides ``tokens`` by USD ``cost`` (independent of display currency conversion),
+              rounds to the nearest integer via ``ROUND_HALF_UP``, and formats with commas.
+            - Pure read-only calculation safe across threads; never raises ``ZeroDivisionError``.
+        """
+        if cost <= Decimal("0"):
+            return "N/A"
+        avg = (Decimal(tokens) / cost).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        return f"{int(avg):,}"
 
     def _get_model_breakdown_for_sessions(
         self, sessions: List[SessionData], force_recalculate: bool = False
@@ -1049,28 +1065,49 @@ class ReportGenerator:
             table.add_column("Cache Read", justify="right", style="table.row.tokens")
             table.add_column("Cache Write", justify="right", style="table.row.tokens")
             table.add_column("Total Tokens", justify="right", style="table.row.tokens")
+            table.add_column("Cache Hit", justify="right", style="table.row.tokens")
             table.add_column("Cost", justify="right", style="table.row.cost")
+            table.add_column("Avg Tokens/$", justify="right", style="table.row.tokens")
+
+            total_sessions = len(
+                {s.session_id for day in daily_usage for s in day.sessions}
+            )
+            total_interactions = 0
+            total_tokens = TokenUsage()
+            total_cost = Decimal("0.0")
 
             for day in daily_usage:
                 day_cost = day.calculate_total_cost(
                     self.analyzer.pricing_data, force_recalculate
                 )
+                day_tokens = day.total_tokens
+                total_interactions += day.total_interactions
+                total_tokens = total_tokens + day_tokens
+                total_cost += day_cost
+
                 table.add_row(
                     day.date.strftime("%Y-%m-%d"),
                     f"{len(day.sessions)}",
                     f"{day.total_interactions}",
-                    f"{day.total_tokens.input:,}",
-                    f"{day.total_tokens.output:,}",
-                    f"{day.total_tokens.cache_read:,}",
-                    f"{day.total_tokens.cache_write:,}",
-                    f"{day.total_tokens.total:,}",
+                    f"{day_tokens.input:,}",
+                    f"{day_tokens.output:,}",
+                    f"{day_tokens.cache_read:,}",
+                    f"{day_tokens.cache_write:,}",
+                    f"{day_tokens.total:,}",
+                    day_tokens.format_cache_hit(),
                     self._fmt_cost(day_cost),
+                    self._fmt_tokens_per_dollar(day_tokens.total, day_cost),
                 )
 
                 model_breakdown = self._get_model_breakdown_for_sessions(
                     day.sessions, force_recalculate
                 )
                 for row in model_breakdown:
+                    sub_tokens = TokenUsage(
+                        input=row["input_tokens"],
+                        cache_read=row["cache_read"],
+                        cache_write=row["cache_write"],
+                    )
                     table.add_row(
                         f"  ↳ {row['model']}",
                         f"{row['sessions']}",
@@ -1080,9 +1117,29 @@ class ReportGenerator:
                         f"{row['cache_read']:,}",
                         f"{row['cache_write']:,}",
                         f"{row['tokens']:,}",
+                        sub_tokens.format_cache_hit(),
                         self._fmt_cost(row["cost"]),
+                        self._fmt_tokens_per_dollar(row["tokens"], row["cost"]),
                         style="table.row.dim",
                     )
+
+            table.add_section()
+            table.add_row(
+                Text("TOTALS", style="table.footer"),
+                Text(f"{total_sessions:,}", style="status.success"),
+                Text(f"{total_interactions:,}", style="status.success"),
+                Text(f"{total_tokens.input:,}", style="table.row.tokens"),
+                Text(f"{total_tokens.output:,}", style="table.row.tokens"),
+                Text(f"{total_tokens.cache_read:,}", style="table.row.tokens"),
+                Text(f"{total_tokens.cache_write:,}", style="table.row.tokens"),
+                Text(f"{total_tokens.total:,}", style="table.row.tokens"),
+                Text(total_tokens.format_cache_hit(), style="table.row.tokens"),
+                Text(self._fmt_cost(total_cost), style="table.row.cost"),
+                Text(
+                    self._fmt_tokens_per_dollar(total_tokens.total, total_cost),
+                    style="table.row.tokens",
+                ),
+            )
 
             self.console.print(table)
         else:
@@ -1178,22 +1235,56 @@ class ReportGenerator:
         table.add_column("Month / Model", style="table.row.time", no_wrap=True)
         table.add_column("Sessions", justify="right", style="status.success")
         table.add_column("Interactions", justify="right", style="status.success")
+        if breakdown:
+            table.add_column("Input", justify="right", style="table.row.tokens")
+            table.add_column("Output", justify="right", style="table.row.tokens")
+            table.add_column("Cache Read", justify="right", style="table.row.tokens")
+            table.add_column("Cache Write", justify="right", style="table.row.tokens")
         table.add_column("Total Tokens", justify="right", style="table.row.tokens")
+        if breakdown:
+            table.add_column("Cache Hit", justify="right", style="table.row.tokens")
         table.add_column("Cost", justify="right", style="table.row.cost")
+        if breakdown:
+            table.add_column("Avg Tokens/$", justify="right", style="table.row.tokens")
+
+        total_sessions = len(
+            {
+                s.session_id
+                for month in monthly_usage
+                for week in month.weekly_usage
+                for day in week.daily_usage
+                for s in day.sessions
+            }
+        )
+        total_interactions = 0
+        total_tokens = TokenUsage()
+        total_cost = Decimal("0.0")
 
         for month in monthly_usage:
             month_cost = month.calculate_total_cost(
                 self.analyzer.pricing_data, force_recalculate
             )
-            table.add_row(
-                f"{month.year}-{month.month:02d}",
-                f"{month.total_sessions}",
-                f"{month.total_interactions}",
-                f"{month.total_tokens.total:,}",
-                self._fmt_cost(month_cost),
-            )
+            month_tokens = month.total_tokens
 
             if breakdown:
+                total_interactions += month.total_interactions
+                total_tokens = total_tokens + month_tokens
+                total_cost += month_cost
+
+                table.add_row(
+                    f"{month.year}-{month.month:02d}",
+                    f"{month.total_sessions}",
+                    f"{month.total_interactions}",
+                    f"{month_tokens.input:,}",
+                    f"{month_tokens.output:,}",
+                    f"{month_tokens.cache_read:,}",
+                    f"{month_tokens.cache_write:,}",
+                    f"{month_tokens.total:,}",
+                    month_tokens.format_cache_hit(),
+                    self._fmt_cost(month_cost),
+                    self._fmt_tokens_per_dollar(month_tokens.total, month_cost),
+                )
+
                 month_sessions = []
                 for week in month.weekly_usage:
                     for day in week.daily_usage:
@@ -1203,21 +1294,63 @@ class ReportGenerator:
                     month_sessions, force_recalculate
                 )
                 for row in model_breakdown:
+                    sub_tokens = TokenUsage(
+                        input=row["input_tokens"],
+                        cache_read=row["cache_read"],
+                        cache_write=row["cache_write"],
+                    )
                     table.add_row(
                         f"  ↳ {row['model']}",
                         f"{row['sessions']}",
                         f"{row['interactions']}",
+                        f"{row['input_tokens']:,}",
+                        f"{row['output_tokens']:,}",
+                        f"{row['cache_read']:,}",
+                        f"{row['cache_write']:,}",
                         f"{row['tokens']:,}",
+                        sub_tokens.format_cache_hit(),
                         self._fmt_cost(row["cost"]),
+                        self._fmt_tokens_per_dollar(row["tokens"], row["cost"]),
                         style="table.row.dim",
                     )
+            else:
+                table.add_row(
+                    f"{month.year}-{month.month:02d}",
+                    f"{month.total_sessions}",
+                    f"{month.total_interactions}",
+                    f"{month_tokens.total:,}",
+                    self._fmt_cost(month_cost),
+                )
+
+        if breakdown:
+            table.add_section()
+            table.add_row(
+                Text("TOTALS", style="table.footer"),
+                Text(f"{total_sessions:,}", style="status.success"),
+                Text(f"{total_interactions:,}", style="status.success"),
+                Text(f"{total_tokens.input:,}", style="table.row.tokens"),
+                Text(f"{total_tokens.output:,}", style="table.row.tokens"),
+                Text(f"{total_tokens.cache_read:,}", style="table.row.tokens"),
+                Text(f"{total_tokens.cache_write:,}", style="table.row.tokens"),
+                Text(f"{total_tokens.total:,}", style="table.row.tokens"),
+                Text(total_tokens.format_cache_hit(), style="table.row.tokens"),
+                Text(self._fmt_cost(total_cost), style="table.row.cost"),
+                Text(
+                    self._fmt_tokens_per_dollar(total_tokens.total, total_cost),
+                    style="table.row.tokens",
+                ),
+            )
 
         self.console.print(table)
 
     def _display_models_breakdown_table(self, model_breakdown: ModelBreakdownReport):
         """Display models breakdown as table."""
+        total_sessions = getattr(model_breakdown, "total_sessions", None)
+        if not isinstance(total_sessions, int) or isinstance(total_sessions, bool):
+            total_sessions = None
         table = self.table_formatter.create_model_breakdown_table(
-            model_breakdown.model_stats
+            model_breakdown.model_stats,
+            total_sessions=total_sessions,
         )
         self.console.print(table)
 

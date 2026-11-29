@@ -24,6 +24,7 @@ class DailyUsage(BaseModel):
             session_tokens = session.total_tokens
             total.input += session_tokens.input
             total.output += session_tokens.output
+            total.reasoning += session_tokens.reasoning
             total.cache_write += session_tokens.cache_write
             total.cache_read += session_tokens.cache_read
         return total
@@ -70,6 +71,7 @@ class WeeklyUsage(BaseModel):
             day_tokens = day.total_tokens
             total.input += day_tokens.input
             total.output += day_tokens.output
+            total.reasoning += day_tokens.reasoning
             total.cache_write += day_tokens.cache_write
             total.cache_read += day_tokens.cache_read
         return total
@@ -116,6 +118,7 @@ class MonthlyUsage(BaseModel):
             week_tokens = week.total_tokens
             total.input += week_tokens.input
             total.output += week_tokens.output
+            total.reasoning += week_tokens.reasoning
             total.cache_write += week_tokens.cache_write
             total.cache_read += week_tokens.cache_read
         return total
@@ -174,6 +177,7 @@ class ModelBreakdownReport(BaseModel):
     timeframe: str  # "daily", "weekly", "monthly", "all"
     start_date: Optional[date] = Field(default=None)
     end_date: Optional[date] = Field(default=None)
+    total_sessions: Optional[int] = Field(default=None)
     model_stats: List[ModelUsageStats] = Field(default_factory=list)
 
     @computed_field
@@ -190,6 +194,7 @@ class ModelBreakdownReport(BaseModel):
         for model in self.model_stats:
             total.input += model.total_tokens.input
             total.output += model.total_tokens.output
+            total.reasoning += model.total_tokens.reasoning
             total.cache_write += model.total_tokens.cache_write
             total.cache_read += model.total_tokens.cache_read
         return total
@@ -256,6 +261,7 @@ class ProjectBreakdownReport(BaseModel):
         for project in self.project_stats:
             total.input += project.total_tokens.input
             total.output += project.total_tokens.output
+            total.reasoning += project.total_tokens.reasoning
             total.cache_write += project.total_tokens.cache_write
             total.cache_read += project.total_tokens.cache_read
         return total
@@ -394,6 +400,7 @@ class TimeframeAnalyzer:
                 self.last_used: Optional[datetime] = None
         
         model_data: Dict[str, ModelStats] = defaultdict(ModelStats)
+        matched_session_ids: Set[str] = set()
 
         for session in sessions:
             if start_date or end_date:
@@ -413,6 +420,8 @@ class TimeframeAnalyzer:
             if not filtered_files:
                 continue
 
+            matched_session_ids.add(session.session_id)
+
             for display_model in {file.display_model for file in filtered_files}:
                 model_files = [f for f in filtered_files if f.display_model == display_model]
                 model_stats = model_data[display_model]
@@ -421,6 +430,7 @@ class TimeframeAnalyzer:
                 for file in model_files:
                     model_stats.tokens.input += file.tokens.input
                     model_stats.tokens.output += file.tokens.output
+                    model_stats.tokens.reasoning += file.tokens.reasoning
                     model_stats.tokens.cache_write += file.tokens.cache_write
                     model_stats.tokens.cache_read += file.tokens.cache_read
                     model_stats.interactions += 1
@@ -485,6 +495,7 @@ class TimeframeAnalyzer:
             timeframe=timeframe,
             start_date=start_date,
             end_date=end_date,
+            total_sessions=len(matched_session_ids),
             model_stats=model_stats_list
         )
 
@@ -542,6 +553,7 @@ class TimeframeAnalyzer:
                 for file in files:
                     project_stats.tokens.input += file.tokens.input
                     project_stats.tokens.output += file.tokens.output
+                    project_stats.tokens.reasoning += file.tokens.reasoning
                     project_stats.tokens.cache_write += file.tokens.cache_write
                     project_stats.tokens.cache_read += file.tokens.cache_read
 

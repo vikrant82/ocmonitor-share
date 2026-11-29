@@ -1,25 +1,34 @@
 """File utility functions for OpenCode Monitor."""
 
 import json
+import math
 import os
 import re
 from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Generator, Set
+from typing import Dict, List, Optional, Any, Generator, Set, Tuple
 from datetime import datetime
 
 from ..models.session import SessionData, InteractionFile, TokenUsage, TimeData
+
+
+CostRecord = Tuple[str, Optional[str], int, int, int, int, int, Optional[str]]
 
 
 @dataclass(frozen=True)
 class SessionMetadata:
     """Lightweight session fields needed for workflow discovery and picking.
 
-    Unlike ``SessionData``, this record never retains an interaction payload.
-    ``start_time``/``end_time`` are local datetimes converted from source
-    millisecond timestamps; ``last_activity_ts`` is a filesystem mtime in
-    Unix seconds (zero when it cannot be read).
+    Invariants & Threading:
+        - Immutable frozen dataclass safe for concurrent reads across threads.
+        - Never retains raw interaction payloads (messages, parts, or paths).
+        - ``start_time``/``end_time`` are local datetimes converted from source
+          millisecond timestamps; ``last_activity_ts`` is a filesystem mtime in
+          Unix seconds (zero when it cannot be read).
+        - Scalar picker summary fields default to ``None``/empty so lightweight
+          test stubs without summary data remain valid and render ``"-"``.
     """
 
     session_id: str
@@ -30,6 +39,47 @@ class SessionMetadata:
     end_time: Optional[datetime]
     display_title: str
     last_activity_ts: float
+    interaction_count: Optional[int] = None
+    total_tokens: Optional[int] = None
+    latest_turn_model_id: Optional[str] = None
+    latest_turn_provider_id: Optional[str] = None
+    latest_prompt_tokens: Optional[int] = None
+    latest_model_id: Optional[str] = None
+    latest_model_ts: float = 0.0
+    stored_cost_total: Decimal = Decimal("0")
+    cost_records: Tuple[CostRecord, ...] = ()
+
+    def calculate_cost(self, pricing_data: Dict[str, Any]) -> Decimal:
+        """Compute exact session total cost from scalar discovery summaries.
+
+        Invariants & Error Behavior:
+            - Matches ``SessionData.calculate_total_cost(pricing_data)`` without
+              hydrating ``InteractionFile`` payloads.
+            - Pure read-only calculation; missing pricing entries resolve to ``0``.
+        """
+        total = self.stored_cost_total
+        for (
+            model_id,
+            provider_id,
+            tok_in,
+            tok_out,
+            tok_cw,
+            tok_cr,
+            tok_reas,
+            stored_cost,
+        ) in self.cost_records:
+            total += FileProcessor.calculate_interaction_cost(
+                pricing_data,
+                model_id=model_id,
+                provider_id=provider_id,
+                input_tokens=tok_in,
+                output_tokens=tok_out,
+                cache_write=tok_cw,
+                cache_read=tok_cr,
+                reasoning=tok_reas,
+                stored_cost=stored_cost,
+            )
+        return total
 
 
 @dataclass
@@ -147,7 +197,7 @@ class FileProcessor:
         # Handle special cases for known model families
         
         # Claude family: claude-opus-4-5 -> claude-opus-4.5, claude-sonnet-4-5 -> claude-sonnet-4.5
-        model_id = re.sub(r'claude-(opus|sonnet|haiku)-(\d+)-(\d+)', r'claude-\1-\2.\3', model_id)
+        model_id = re.sub(r'claude-(opus|sonnet|haiku|fable)-(\d+)-(\d+)', r'claude-\1-\2.\3', model_id)
         
         # Gemini family: gemini-3-pro -> gemini-3-pro (keep as is)
         # GPT family: gpt-5-1 -> gpt-5.1, gpt-5-2 -> gpt-5.2
@@ -157,6 +207,71 @@ class FileProcessor:
         model_id = re.sub(r'kimi-k-(\d+)', r'kimi-k\1', model_id)
         
         return model_id
+
+    @staticmethod
+    def lookup_same_provider_pricing(
+        pricing_data: Dict[str, Any], model_id: str, provider_id: Optional[str] = None
+    ) -> Optional[Any]:
+        """Lookup pricing strictly within the same explicit provider (no bare or cross-provider fallback).
+
+        Matches:
+          1. ``provider_id/model_id`` exact match
+          2. ``provider_id/normalize(model_id)`` match
+          3. Case-insensitive or normalized-alias match on keys prefixed with ``provider_id/``
+
+        Args:
+            pricing_data: Dictionary of model pricing information
+            model_id: Raw or provider-prefixed model ID
+            provider_id: Explicit provider ID (or inferred from ``provider/model`` prefix)
+
+        Returns:
+            Matched pricing object for the same provider, or None
+        """
+        if not pricing_data:
+            return None
+
+        raw_model = (model_id or "unknown").strip().lower()
+        provider = (provider_id or "").strip().lower() or None
+
+        if "/" in raw_model:
+            embedded_provider, _, remainder = raw_model.partition("/")
+            if not provider:
+                provider = embedded_provider or None
+                raw_model = remainder
+            elif provider == embedded_provider:
+                raw_model = remainder
+
+        if not provider or not raw_model:
+            return None
+
+        normalized = FileProcessor._normalize_model_name(raw_model)
+
+        # Step 1: exact provider/raw_model
+        exact_key = f"{provider}/{raw_model}"
+        if exact_key in pricing_data:
+            return pricing_data[exact_key]
+
+        # Step 2: provider/normalize(raw_model)
+        norm_key = f"{provider}/{normalized}"
+        if norm_key in pricing_data:
+            return pricing_data[norm_key]
+
+        # Step 3: same-provider normalized/case-insensitive alias scan
+        for key, value in pricing_data.items():
+            if not isinstance(key, str) or "/" not in key:
+                continue
+            key_provider, key_model = key.split("/", 1)
+            if key_provider.lower() != provider:
+                continue
+            key_model_lower = key_model.lower()
+            if (
+                key_model_lower == raw_model
+                or key_model_lower == normalized
+                or FileProcessor._normalize_model_name(key_model_lower) == normalized
+            ):
+                return value
+
+        return None
 
     @staticmethod
     def lookup_pricing(
@@ -186,25 +301,27 @@ class FileProcessor:
         normalized = FileProcessor._normalize_model_name(raw_model)
         provider = (provider_id or "").lower() or None
 
-        # Step 1: provider_id/model_id exact match
-        if provider:
-            key = f"{provider}/{raw_model}"
-            if key in pricing_data:
-                return pricing_data[key]
+        # Steps 1 & 2: same-provider exact / normalized match
+        same_provider_match = FileProcessor.lookup_same_provider_pricing(
+            pricing_data, model_id=raw_model, provider_id=provider
+        )
+        if same_provider_match is not None:
+            return same_provider_match
 
-        # Step 2: provider_id/normalize(model_id)
-        if provider:
-            key = f"{provider}/{normalized}"
-            if key in pricing_data:
-                return pricing_data[key]
+        bare_raw = raw_model.split("/", 1)[1] if "/" in raw_model else raw_model
+        bare_normalized = FileProcessor._normalize_model_name(bare_raw)
 
         # Step 3: bare model_id exact match (backward compat / old models.json)
         if raw_model in pricing_data:
             return pricing_data[raw_model]
+        if bare_raw in pricing_data:
+            return pricing_data[bare_raw]
 
         # Step 4: bare normalized exact match (backward compat)
         if normalized in pricing_data:
             return pricing_data[normalized]
+        if bare_normalized in pricing_data:
+            return pricing_data[bare_normalized]
 
         # Step 5: scan all keys for */model_id or */normalized
         for key, value in pricing_data.items():
@@ -212,12 +329,18 @@ class FileProcessor:
                 continue
             if '/' in key:
                 _, key_model = key.split('/', 1)
-                if key_model == raw_model or key_model == normalized:
+                key_model_lower = key_model.lower()
+                if (
+                    key_model_lower == bare_raw
+                    or key_model_lower == bare_normalized
+                    or FileProcessor._normalize_model_name(key_model_lower) == bare_normalized
+                ):
                     return value
             else:
+                key_lower = key.lower()
                 # Existing prefix-scan for -extended variant matching
-                if key.replace('-extended', '') == normalized or \
-                   normalized.replace('-extended', '') == key:
+                if key_lower.replace('-extended', '') == bare_normalized or \
+                   bare_normalized.replace('-extended', '') == key_lower:
                     return value
 
         return None
@@ -229,6 +352,128 @@ class FileProcessor:
             provider, _, model = display_model.partition('/')
             return provider, model
         return "", display_model
+
+    @staticmethod
+    def compact_model_id(
+        model_id: Optional[str], provider_id: Optional[str] = None
+    ) -> Optional[str]:
+        """Return compact bare model identifier without provider prefix, or ``None``.
+
+        Invariants & Error Behavior:
+            - Strips ``provider_id/`` and any nested ``provider/`` prefix.
+            - Treats ``None``, empty strings, and ``"unknown"`` as absent (``None``).
+            - Pure read-only string normalization; never raises on arbitrary input.
+        """
+        if not isinstance(model_id, str):
+            return None
+        candidate = model_id.strip()
+        if not candidate or candidate.lower() == "unknown":
+            return None
+        if isinstance(provider_id, str) and provider_id.strip():
+            prefix = f"{provider_id.strip().lower()}/"
+            if candidate.lower().startswith(prefix):
+                candidate = candidate[len(prefix) :].strip()
+        if "/" in candidate:
+            candidate = candidate.rsplit("/", 1)[-1].strip()
+        if not candidate or candidate.lower() == "unknown":
+            return None
+        return candidate
+
+    @staticmethod
+    def _coerce_nonneg_int(value: Any, default: int = 0) -> int:
+        """Coerce numeric value to a non-negative integer, rejecting booleans and non-finite floats."""
+        if isinstance(value, bool) or value is None:
+            return default
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+    @staticmethod
+    def calculate_interaction_cost(
+        pricing_data: Dict[str, Any],
+        *,
+        model_id: str,
+        provider_id: Optional[str] = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_write: int = 0,
+        cache_read: int = 0,
+        reasoning: int = 0,
+        stored_cost: Any = None,
+        force_recalculate: bool = False,
+    ) -> Decimal:
+        """Compute exact cost for one assistant interaction from scalar fields.
+
+        Invariants & Error Behavior:
+            - Preserves ``InteractionFile.calculate_cost`` semantics: uses valid
+              positive ``stored_cost`` (with ``github-copilot`` ``cache_write`` fee
+              recovery when ``stored_cost`` matches the non-write subtotal within
+              ``1e-9``), falling back to ``pricing.resolve_rates(prompt_tokens)``
+              with ``output_tokens + reasoning`` billed at the output rate.
+            - Pure read-only ``Decimal`` calculation; invalid ``stored_cost`` values
+              and unlisted models fall back cleanly without raising.
+        """
+        if not force_recalculate and stored_cost is not None and not isinstance(stored_cost, bool):
+            try:
+                stored_dec = Decimal(str(stored_cost))
+            except (InvalidOperation, ValueError, TypeError, ArithmeticError):
+                stored_dec = None
+
+            if stored_dec is not None and stored_dec.is_finite() and stored_dec > Decimal("0"):
+                is_copilot = (
+                    provider_id.strip().lower() == "github-copilot"
+                    if (provider_id is not None and provider_id.strip())
+                    else (model_id or "").strip().lower().startswith("github-copilot/")
+                )
+                if is_copilot and cache_write > 0 and pricing_data:
+                    same_provider_pricing = FileProcessor.lookup_same_provider_pricing(
+                        pricing_data,
+                        model_id=model_id,
+                        provider_id="github-copilot",
+                    )
+                    if same_provider_pricing is not None:
+                        million = Decimal("1000000")
+                        context_tokens = input_tokens + cache_read + cache_write
+                        input_rate, output_rate, write_rate, read_rate = (
+                            InteractionFile._resolve_pricing_rates(
+                                same_provider_pricing, context_tokens
+                            )
+                        )
+                        if write_rate > Decimal("0"):
+                            subtotal_without_write = (
+                                Decimal(input_tokens) * input_rate
+                                + Decimal(output_tokens + reasoning) * output_rate
+                                + Decimal(cache_read) * read_rate
+                            ) / million
+                            if abs(stored_dec - subtotal_without_write) <= Decimal("1e-9"):
+                                return (
+                                    stored_dec
+                                    + (Decimal(cache_write) * write_rate) / million
+                                )
+                return stored_dec
+
+        pricing = FileProcessor.lookup_pricing(
+            pricing_data,
+            model_id=model_id,
+            provider_id=provider_id,
+        )
+        if pricing is None:
+            return Decimal("0.0")
+
+        million = Decimal("1000000")
+        context_tokens = input_tokens + cache_read + cache_write
+        input_rate, output_rate, cache_write_rate, cache_read_rate = (
+            InteractionFile._resolve_pricing_rates(pricing, context_tokens)
+        )
+        return (
+            Decimal(input_tokens) * input_rate
+            + Decimal(output_tokens + reasoning) * output_rate
+            + Decimal(cache_write) * cache_write_rate
+            + Decimal(cache_read) * cache_read_rate
+        ) / million
 
     @staticmethod
     def extract_project_name(path_str: str) -> str:
@@ -319,8 +564,15 @@ class FileProcessor:
 
         try:
             # Extract basic information
-            model_id = data.get('modelID') or 'unknown'
-            provider_id = (data.get('providerID') or '').lower() or None
+            nested_model = data.get('model') if isinstance(data.get('model'), dict) else {}
+            model_id = (
+                data.get('modelID')
+                or nested_model.get('modelID')
+                or nested_model.get('id')
+                or 'unknown'
+            )
+            raw_provider = data.get('providerID') or nested_model.get('providerID') or ''
+            provider_id = str(raw_provider).lower() or None
 
             # Handle fully qualified model names
             model_id = FileProcessor._extract_model_name(model_id)
@@ -330,10 +582,11 @@ class FileProcessor:
             cache_data = tokens_data.get('cache', {})
 
             tokens = TokenUsage(
-                input=tokens_data.get('input', 0),
-                output=tokens_data.get('output', 0),
-                cache_write=cache_data.get('write', 0),
-                cache_read=cache_data.get('read', 0)
+                input=max(0, tokens_data.get('input', 0) or 0),
+                output=max(0, tokens_data.get('output', 0) or 0),
+                cache_write=max(0, cache_data.get('write', 0) or 0),
+                cache_read=max(0, cache_data.get('read', 0) or 0),
+                reasoning=max(0, tokens_data.get('reasoning', 0) or 0),
             )
 
             # Extract time data
@@ -447,29 +700,149 @@ class FileProcessor:
 
     @staticmethod
     def _discover_session_directory_metadata(session_dir: Path) -> Optional[SessionMetadata]:
-        """Extract grouping metadata from one session directory without retaining payloads."""
+        """Extract grouping and picker summary metadata from one session directory without retaining payloads."""
         json_files = FileProcessor.find_json_files(session_dir)
         interactions = []
+        total_visible_tokens = 0
+        stored_cost_total = Decimal("0")
+        cost_records: List[CostRecord] = []
+
         for json_file in json_files:
             data = FileProcessor.load_json_file(json_file)
-            if not data:
+            if not isinstance(data, dict) or not data:
                 continue
             try:
-                tokens = data.get("tokens", {})
-                cache = tokens.get("cache", {})
-                if sum((tokens.get(key, 0) or 0) for key in ("input", "output")) + sum(
-                    (cache.get(key, 0) or 0) for key in ("write", "read")
-                ) <= 0:
+                tokens = data.get("tokens") or {}
+                if not isinstance(tokens, dict):
+                    continue
+                cache = tokens.get("cache") or {}
+                if not isinstance(cache, dict):
+                    cache = {}
+
+                tok_in = FileProcessor._coerce_nonneg_int(tokens.get("input", 0))
+                tok_out = FileProcessor._coerce_nonneg_int(tokens.get("output", 0))
+                tok_cw = FileProcessor._coerce_nonneg_int(cache.get("write", 0))
+                tok_cr = FileProcessor._coerce_nonneg_int(cache.get("read", 0))
+                tok_reas = FileProcessor._coerce_nonneg_int(tokens.get("reasoning", 0))
+                visible_tokens = tok_in + tok_out + tok_cw + tok_cr
+                if visible_tokens <= 0:
                     continue
 
                 time_info = data.get("time") or {}
                 path_info = data.get("path") or {}
-                created = time_info.get("created")
-                completed = time_info.get("completed")
-                created_time = datetime.fromtimestamp(created / 1000) if created else None
-                completed_time = datetime.fromtimestamp(completed / 1000) if completed else None
-                project_path = path_info.get("cwd") or path_info.get("root")
-                interactions.append((json_file, data.get("agent"), project_path, created_time, completed_time))
+                created = time_info.get("created") if isinstance(time_info, dict) else None
+                completed = time_info.get("completed") if isinstance(time_info, dict) else None
+                created_ms = (
+                    int(created)
+                    if isinstance(created, (int, float)) and not isinstance(created, bool)
+                    else None
+                )
+                completed_ms = (
+                    int(completed)
+                    if isinstance(completed, (int, float)) and not isinstance(completed, bool)
+                    else None
+                )
+                created_time = (
+                    datetime.fromtimestamp(created_ms / 1000)
+                    if created_ms is not None and created_ms > 0
+                    else None
+                )
+                completed_time = (
+                    datetime.fromtimestamp(completed_ms / 1000)
+                    if completed_ms is not None and completed_ms > 0
+                    else None
+                )
+                project_path = (
+                    (path_info.get("cwd") or path_info.get("root"))
+                    if isinstance(path_info, dict)
+                    else None
+                )
+
+                raw_nested = data.get("model")
+                nested_model = raw_nested if isinstance(raw_nested, dict) else {}
+                raw_model_val = (
+                    data.get("modelID")
+                    or nested_model.get("modelID")
+                    or nested_model.get("id")
+                    or "unknown"
+                )
+                model_id = (
+                    FileProcessor._extract_model_name(str(raw_model_val))
+                    if isinstance(raw_model_val, str) and raw_model_val.strip()
+                    else "unknown"
+                )
+                raw_provider = data.get("providerID") or nested_model.get("providerID") or ""
+                provider_id = (
+                    str(raw_provider).strip().lower() or None
+                    if isinstance(raw_provider, str)
+                    else None
+                )
+
+                try:
+                    file_mtime = json_file.stat().st_mtime
+                except OSError:
+                    file_mtime = 0.0
+
+                raw_cost = data.get("cost")
+                stored_dec: Optional[Decimal] = None
+                if raw_cost is not None and not isinstance(raw_cost, bool):
+                    try:
+                        candidate_dec = Decimal(str(raw_cost))
+                        if candidate_dec.is_finite() and candidate_dec > Decimal("0"):
+                            stored_dec = candidate_dec
+                    except (InvalidOperation, ValueError, TypeError, ArithmeticError):
+                        stored_dec = None
+
+                is_copilot = (
+                    provider_id == "github-copilot"
+                    if provider_id
+                    else model_id.startswith("github-copilot/")
+                )
+                if stored_dec is not None and not (is_copilot and tok_cw > 0):
+                    stored_cost_total += stored_dec
+                else:
+                    cost_records.append(
+                        (
+                            model_id,
+                            provider_id,
+                            tok_in,
+                            tok_out,
+                            tok_cw,
+                            tok_cr,
+                            tok_reas,
+                            str(stored_dec) if stored_dec is not None else None,
+                        )
+                    )
+
+                total_visible_tokens += visible_tokens
+                primary_ms = (
+                    created_ms
+                    if created_ms is not None and created_ms > 0
+                    else (
+                        completed_ms
+                        if completed_ms is not None and completed_ms > 0
+                        else int(file_mtime * 1000)
+                    )
+                )
+                secondary_ms = (
+                    completed_ms
+                    if completed_ms is not None and completed_ms > 0
+                    else primary_ms
+                )
+                prompt_tokens = tok_in + tok_cr + tok_cw
+                interactions.append(
+                    (
+                        file_mtime,
+                        data.get("agent"),
+                        project_path,
+                        created_time,
+                        completed_time,
+                        (primary_ms, secondary_ms, file_mtime, json_file.name),
+                        model_id,
+                        provider_id,
+                        prompt_tokens,
+                    )
+                )
             except (AttributeError, TypeError, ValueError, OverflowError, OSError):
                 continue
 
@@ -479,12 +852,36 @@ class FileProcessor:
         first = min(interactions, key=lambda row: row[3] or datetime.min)
         projects = [row[2] for row in interactions if row[2]]
         project_path = Counter(projects).most_common(1)[0][0] if projects else None
-        try:
-            last_activity_ts = max(row[0].stat().st_mtime for row in interactions)
-        except OSError:
-            last_activity_ts = 0.0
+        last_activity_ts = max(row[0] for row in interactions)
         start_times = [row[3] for row in interactions if row[3] is not None]
         end_times = [row[4] for row in interactions if row[4] is not None]
+
+        latest_turn = max(interactions, key=lambda row: row[5])
+        known_model_turns = [
+            row
+            for row in interactions
+            if FileProcessor.compact_model_id(row[6], row[7]) is not None
+        ]
+        latest_known_turn = (
+            max(known_model_turns, key=lambda row: row[5])
+            if known_model_turns
+            else None
+        )
+        latest_compact_model = (
+            FileProcessor.compact_model_id(latest_known_turn[6], latest_known_turn[7])
+            if latest_known_turn is not None
+            else None
+        )
+        latest_model_ts = (
+            latest_known_turn[5][0] / 1000.0
+            if latest_known_turn is not None
+            else 0.0
+        )
+
+        ctx_model_turn = (
+            latest_known_turn if latest_known_turn is not None else latest_turn
+        )
+
         return SessionMetadata(
             session_id=session_dir.name,
             session_path=session_dir,
@@ -494,6 +891,15 @@ class FileProcessor:
             end_time=max(end_times) if end_times else None,
             display_title=FileProcessor.find_session_title(session_dir.name) or session_dir.name,
             last_activity_ts=last_activity_ts,
+            interaction_count=len(interactions),
+            total_tokens=total_visible_tokens,
+            latest_turn_model_id=ctx_model_turn[6],
+            latest_turn_provider_id=ctx_model_turn[7],
+            latest_prompt_tokens=latest_turn[8],
+            latest_model_id=latest_compact_model,
+            latest_model_ts=latest_model_ts,
+            stored_cost_total=stored_cost_total,
+            cost_records=tuple(cost_records),
         )
 
     @staticmethod

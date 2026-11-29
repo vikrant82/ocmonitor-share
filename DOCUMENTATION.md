@@ -501,14 +501,15 @@ ocmonitor live ~/.local/share/opencode/storage/message --refresh 10
 - 📊 Real-time cost tracking with progress indicators  
 - ⏱️ Live session duration with 5-hour progress bar and color-coded time alerts
 - 📈 Token usage updates and context window monitoring; the Tokens pane shows the cumulative cache-hit rate for the session, or the combined workflow when sub-agents are included
-- 📊 Compact per-agent/model metrics show `Completed prompts: 16 | Cache Hit: 97.0%`; each model pane for an agent repeats that agent's cumulative cache rate across models and workflow sessions
+- 📊 Compact per-agent/model metrics show `Completed prompts: 16 | Cache Hit: 97.0% | Inputs (approx): 1,234`; each agent's input estimate and cumulative cache rate repeat across its model panes
+- 📥 SQLite-mode dashboards estimate user-input message counts per agent plus separate workflow-total and unattributed counts; file mode or unavailable/corrupt SQLite data displays `N/A`
 - 🚦 Color-coded status indicators (green/orange/yellow/red based on time elapsed)
 - 📂 Project name display for better context awareness
 - 📝 Human-readable session titles replacing cryptic session IDs
 - 🎨 Clean, professional styling with optimal space utilization
 - 🔧 **Tool Usage Stats** - Real-time success rates for tools (bash, read, edit, etc.)
 
-The dashboard cache-hit rate includes all prompt usage, including the first request, and is calculated as `100 × cache_read / (input + cache_read + cache_write)` (output excluded), to one decimal place. A zero prompt-token denominator displays `N/A`. It is cumulative, not a guarantee that the first request misses. Completed prompt counts are validated stored prompts with completed responses, excluding known synthetic prompts; in compact panes, missing agent counts are zero and unavailable counts display `N/A`. The compact count appears alongside each agent/model pane; the detailed workflow-wide summary is available in Recent Turns.
+The dashboard cache-hit rate includes all prompt usage, including the first request, and is calculated as `100 × cache_read / (input + cache_read + cache_write)` (output excluded), to one decimal place. A zero prompt-token denominator displays `N/A`. It is cumulative, not a guarantee that the first request misses. Completed prompt counts are validated stored prompts with completed responses, excluding known synthetic prompts; in compact panes, missing agent counts are zero and unavailable counts display `N/A`, while the detailed workflow-wide completed-turn summary remains in Recent Turns. Approximate input counts estimate user-input message counts, not token volume or completion status; failed or open/in-flight retained inputs may count regardless of outcome, while pending inbox rows are omitted because their version-dependent records cannot be reliably deduplicated. Workflow total and unattributed input counts are shown separately. Estimates can be incomplete or misattributed with missing/migrated history, synthetic messages, execution/tool-only activity, agent switching, or current-session fallbacks. Available but missing per-agent entries display zero; file mode or unavailable/corrupt data displays `N/A`.
 
 [![Live Dashboard Screenshot](screenshots/live_dashboard.png)](screenshots/live_dashboard.png)
 

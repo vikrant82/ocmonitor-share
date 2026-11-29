@@ -6,7 +6,9 @@ into loading interaction histories just to display a choice.
 """
 
 from datetime import datetime
+import json
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
@@ -93,6 +95,257 @@ class TestMetadataOnlyWorkflowPicker:
 
         assert selected == "sqlite-workflow"
         recent_mock.assert_called_once_with(db_path, limit=5)
+
+    def test_sqlite_picker_renders_metrics_without_hydrating_sessions_or_reading_parts(
+        self, monkeypatch, tmp_path
+    ):
+        from io import StringIO
+        from decimal import Decimal
+        from ocmonitor.config import ModelPricing
+        from ocmonitor.ui.theme import get_theme
+
+        db_path = tmp_path / "opencode.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT);
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT,
+                title TEXT, directory TEXT, time_created INTEGER NOT NULL
+            );
+            CREATE TABLE session_message (
+                id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL, type TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL, PRIMARY KEY (session_id, seq)
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO project VALUES (?, ?, ?)",
+            ("proj", "/work/picker-app", "picker-app"),
+        )
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?)",
+            ("ses_root_long_id_001", "proj", None, "Picker Root", "/work/picker-app", 1000),
+        )
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?)",
+            ("ses_sub_001", "proj", "ses_root_long_id_001", "Sub Worker", "/work/picker-app", 2000),
+        )
+        conn.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "m1",
+                "ses_root_long_id_001",
+                1,
+                "assistant",
+                1000,
+                1500,
+                json.dumps(
+                    {
+                        "time": {"created": 1000, "completed": 1500},
+                        "model": {"providerID": "anthropic", "id": "claude-sonnet-4.5"},
+                        "cost": 0.42,
+                        "tokens": {
+                            "input": 20000,
+                            "output": 2000,
+                            "reasoning": 500,
+                            "cache": {"read": 80000, "write": 0},
+                        },
+                    }
+                ),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "m2",
+                "ses_sub_001",
+                1,
+                "assistant",
+                2000,
+                2500,
+                json.dumps(
+                    {
+                        "time": {"created": 2000, "completed": 2500},
+                        "model": {"providerID": "openai", "id": "gpt-5.4"},
+                        "cost": 0.08,
+                        "tokens": {
+                            "input": 5000,
+                            "output": 500,
+                            "reasoning": 100,
+                            "cache": {"read": 34500, "write": 0},
+                        },
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(SQLiteProcessor, "find_database_path", lambda: db_path)
+        monkeypatch.setattr(
+            SQLiteProcessor, "get_all_active_workflows", _metadata_only_failure
+        )
+        monkeypatch.setattr(
+            SQLiteProcessor, "get_recent_workflows", _metadata_only_failure
+        )
+        monkeypatch.setattr(SQLiteProcessor, "get_workflow_by_id", _metadata_only_failure)
+        monkeypatch.setattr(SQLiteProcessor, "load_session_data", _metadata_only_failure)
+        monkeypatch.setattr(
+            SQLiteProcessor, "load_session_messages", _metadata_only_failure
+        )
+
+        real_get_conn = SQLiteProcessor._get_connection
+
+        def guarded_conn(path):
+            raw_conn = real_get_conn(path)
+            raw_conn.set_authorizer(
+                lambda action, arg1, *_rest: (
+                    sqlite3.SQLITE_DENY
+                    if arg1 in {"part", "session_part"}
+                    else sqlite3.SQLITE_OK
+                )
+            )
+            return raw_conn
+
+        monkeypatch.setattr(SQLiteProcessor, "_get_connection", staticmethod(guarded_conn))
+
+        pricing = {
+            "anthropic/claude-sonnet-4.5": ModelPricing(
+                input=Decimal("3.0"),
+                output=Decimal("15.0"),
+                cacheWrite=Decimal("3.75"),
+                cacheRead=Decimal("0.30"),
+                contextWindow=200000,
+                sessionQuota=Decimal("10.0"),
+            )
+        }
+        buf = StringIO()
+        console = Console(file=buf, theme=get_theme("dark"), force_terminal=False)
+        monitor = LiveMonitor(pricing_data=pricing, console=console, init_from_db=False)
+        monkeypatch.setattr(monitor.console, "input", lambda _: "1")
+
+        selected = monitor.pick_sqlite_workflow(last=5)
+
+        assert selected == "ses_root_long_id_001"
+        rendered = buf.getvalue()
+        assert "claude-sonnet-4.5" in rendered
+        assert "1+1 sub" in rendered
+        assert "142k" in rendered
+        assert "100k/200k (50%)" in rendered
+        assert "$0.50" in rendered
+        assert "ses_root_long_id_001" in rendered
+
+    def test_sqlite_picker_summary_skips_init_poll_and_np_navigation_but_runs_on_list(
+        self, monkeypatch, tmp_path
+    ):
+        db_path = tmp_path / "opencode.db"
+        db_path.touch()
+        monkeypatch.setattr(SQLiteProcessor, "find_database_path", lambda: db_path)
+
+        wf_a = {
+            "workflow_id": "wf-a",
+            "main_session_id": "wf-a",
+            "member_session_ids": ["wf-a"],
+            "display_title": "Workflow A",
+            "project_name": "proj",
+            "session_count": 1,
+            "sub_agent_count": 0,
+            "last_activity_ts": 2_000_000,
+            "active": True,
+        }
+        wf_b = {
+            "workflow_id": "wf-b",
+            "main_session_id": "wf-b",
+            "member_session_ids": ["wf-b"],
+            "display_title": "Workflow B",
+            "project_name": "proj",
+            "session_count": 1,
+            "sub_agent_count": 0,
+            "last_activity_ts": 1_000_000,
+            "active": True,
+        }
+        monkeypatch.setattr(
+            SQLiteProcessor, "list_active_workflow_metadata", lambda *_a, **_k: [wf_a, wf_b]
+        )
+        monkeypatch.setattr(
+            SQLiteProcessor, "list_recent_workflow_metadata", lambda *_a, **_k: []
+        )
+
+        summary_calls = []
+        monkeypatch.setattr(
+            SQLiteProcessor,
+            "summarize_workflow_picker_metrics",
+            classmethod(
+                lambda cls, workflows, **_kwargs: (
+                    summary_calls.append([w["workflow_id"] for w in workflows]) or {}
+                )
+            ),
+        )
+
+        # 1. __init__(init_from_db=True) must NOT run picker summary
+        monitor = LiveMonitor(pricing_data={}, init_from_db=True)
+        assert summary_calls == []
+
+        class _NoopLive:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def update(self, *_a, **_k):
+                pass
+
+            def stop(self):
+                pass
+
+            def start(self, **_k):
+                pass
+
+        hydrated_stub = lambda wf_id: {
+            "workflow_id": wf_id,
+            "main_session": SimpleNamespace(session_id=wf_id, files=[], non_zero_token_files=[]),
+            "sub_agents": [],
+            "all_sessions": [SimpleNamespace(session_id=wf_id, files=[], non_zero_token_files=[])],
+            "project_name": "proj",
+            "display_title": wf_id,
+            "session_count": 1,
+            "sub_agent_count": 0,
+            "has_sub_agents": False,
+        }
+        monkeypatch.setattr(live_monitor_module, "Live", _NoopLive)
+        monkeypatch.setattr(monitor, "_enable_raw_input_mode", lambda: True)
+        monkeypatch.setattr(monitor, "_disable_raw_input_mode", lambda: None)
+        monkeypatch.setattr(
+            monitor, "_hydrate_sqlite_metadata_workflow", lambda meta, _db: hydrated_stub(meta["workflow_id"])
+        )
+        monkeypatch.setattr(
+            monitor, "_refresh_sqlite_workflow_metadata", lambda meta, _db: meta
+        )
+        monkeypatch.setattr(
+            monitor, "_generate_sqlite_workflow_dashboard", lambda *_a, **_k: "dash"
+        )
+        monkeypatch.setattr(
+            monitor, "_pick_workflow_during_live", lambda *_a, **_k: None
+        )
+
+        # 2. Startup + timer poll (None) + 'n' + '1' must NOT run picker summary; 'l' MUST run it once
+        commands = iter([None, "n", "1", "l", "q"])
+        monkeypatch.setattr(monitor, "_poll_live_switch_command", lambda: next(commands))
+
+        monitor.start_sqlite_workflow_monitoring(
+            refresh_interval=0, interactive_switch=True
+        )
+        assert summary_calls == [["wf-a", "wf-b"]]
 
 
 class TestPinnedRefreshLoadingScope:
@@ -581,6 +834,83 @@ class TestLiveLoopLoadingScope:
         assert "Completed stored prompts by agent:" in unavailable
         assert "Unavailable" in unavailable
         assert "known synthetic excluded" in unavailable
+
+    def test_file_mode_input_counts_stay_unavailable_and_recent_turns_stay_completed_only(self):
+        monitor = LiveMonitor(pricing_data={}, init_from_db=False)
+        workflow = {"all_sessions": [SimpleNamespace(session_id="file-session")]}
+
+        input_counts = monitor._get_input_counts(workflow, sqlite_mode=False)
+        recent_turn_summary = monitor._completed_turn_summary({"build": 2}).plain
+
+        assert input_counts is None
+        assert "Completed stored prompts by agent:" in recent_turn_summary
+        assert "build: 2" in recent_turn_summary
+        assert "Inputs (approx)" not in recent_turn_summary
+
+    def test_sqlite_input_estimates_use_separate_data_from_recent_completed_turns(
+        self, monkeypatch, tmp_path
+    ):
+        db_path = tmp_path / "input-counts.db"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT,
+                title TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO session VALUES ('root', 'project', NULL, 'title', 1, 1)"
+        )
+        messages = [
+            ("u1", 2, {"role": "user", "agent": "build"}),
+            ("a1", 3, {"role": "assistant", "parentID": "u1", "finish": "stop"}),
+            ("u2", 4, {"role": "user", "agent": "build"}),
+        ]
+        for message_id, timestamp, payload in messages:
+            conn.execute(
+                "INSERT INTO message VALUES (?, 'root', ?, ?, ?)",
+                (message_id, timestamp, timestamp, json.dumps(payload)),
+            )
+        for part_id, message_id, timestamp in (("p1", "u1", 2), ("p2", "u2", 4)):
+            conn.execute(
+                "INSERT INTO part VALUES (?, ?, 'root', ?, ?, ?)",
+                (
+                    part_id,
+                    message_id,
+                    timestamp,
+                    timestamp,
+                    json.dumps({"type": "text", "text": "user request"}),
+                ),
+            )
+        conn.commit()
+        conn.close()
+        monkeypatch.setenv("OCMONITOR_DATABASE_FILE", str(db_path))
+
+        monitor = LiveMonitor(pricing_data={}, init_from_db=False)
+        workflow = {"all_sessions": [SimpleNamespace(session_id="root")]}
+        input_counts = monitor._get_input_counts(workflow, sqlite_mode=True)
+        completed_turn_counts = monitor._get_completed_turn_counts(
+            workflow, sqlite_mode=True
+        )
+
+        assert input_counts == {
+            "by_agent": {"build": 2}, "unattributed": 0, "total": 2
+        }
+        assert completed_turn_counts == {"build": 1}
+        summary = monitor._completed_turn_summary(completed_turn_counts).plain
+        assert "Completed stored prompts by agent:" in summary
+        assert "build: 1" in summary
+        assert "Inputs (approx)" not in summary
 
     def test_recent_turn_manual_refresh_updates_completed_count_summary(self, monkeypatch):
         monitor = LiveMonitor(pricing_data={}, init_from_db=False)

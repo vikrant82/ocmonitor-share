@@ -698,6 +698,326 @@ class TestLiveCommand:
         assert result.exit_code == 0
         assert captured_limit.get("limit") == 5
 
+    def test_live_pick_renders_enhanced_columns_without_truncating_ids_in_file_and_sqlite_modes(
+        self, tmp_path
+    ):
+        """End-to-end --pick renders all 11 columns and full IDs on narrow CliRunner captures."""
+        import json
+        import sqlite3
+        import time
+
+        runner = CliRunner()
+
+        # 1. File mode --pick (cancelled with newline)
+        sessions_dir = tmp_path / "sessions"
+        sessions_dir.mkdir()
+        main_id = "ses_file_root_untruncated_identifier_99"
+        sub_id = "ses_file_sub_01"
+        (sessions_dir / main_id).mkdir()
+        (sessions_dir / sub_id).mkdir()
+        (sessions_dir / main_id / "inter_0001.json").write_text(
+            json.dumps(
+                {
+                    "agent": "build",
+                    "providerID": "anthropic",
+                    "modelID": "claude-sonnet-4.5",
+                    "cost": 1.25,
+                    "tokens": {
+                        "input": 20000,
+                        "output": 2500,
+                        "cache": {"read": 120000, "write": 0},
+                    },
+                    "time": {"created": 1700000001000, "completed": 1700000002000},
+                    "path": {"cwd": "/workspace/picker-demo"},
+                }
+            )
+        )
+        (sessions_dir / sub_id / "inter_0001.json").write_text(
+            json.dumps(
+                {
+                    "agent": "explore",
+                    "providerID": "openai",
+                    "modelID": "gpt-5.4",
+                    "cost": 0.15,
+                    "tokens": {
+                        "input": 3000,
+                        "output": 500,
+                        "cache": {"read": 0, "write": 0},
+                    },
+                    "time": {"created": 1700000003000, "completed": 1700000004000},
+                    "path": {"cwd": "/workspace/picker-demo"},
+                }
+            )
+        )
+
+        file_result = runner.invoke(
+            cli,
+            [
+                "--no-remote",
+                "live",
+                str(sessions_dir),
+                "--source",
+                "files",
+                "--pick",
+                "--no-color",
+            ],
+            input="\n",
+        )
+        assert file_result.exit_code == 0, file_result.output
+        for expected in (
+            "Model",
+            "Workflow",
+            "Interactions",
+            "Tokens",
+            "Context",
+            "Cost",
+            "claude-sonnet-4.5",
+            "1+1 sub",
+            "146k",
+            "140k/",
+            "$1.40",
+            main_id,
+        ):
+            assert expected in file_result.output
+
+        # 2. SQLite mode --pick (cancelled with newline, no COLUMNS env)
+        db_path = tmp_path / "opencode.db"
+        conn = sqlite3.connect(db_path)
+        now_ms = int(time.time() * 1000)
+        conn.executescript(
+            """
+            CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT);
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT,
+                title TEXT, time_created INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+                data TEXT NOT NULL
+            );
+            """
+        )
+        sql_main_id = "ses_sqlite_root_untruncated_identifier_88"
+        conn.execute(
+            "INSERT INTO project VALUES ('p1', '/workspace/sql-demo', 'sql-demo')"
+        )
+        conn.execute(
+            "INSERT INTO session VALUES (?, 'p1', NULL, 'SQLite Root Title', ?)",
+            (sql_main_id, now_ms - 5000),
+        )
+        conn.execute(
+            "INSERT INTO message VALUES ('m1', ?, ?, ?)",
+            (
+                sql_main_id,
+                now_ms - 4000,
+                json.dumps(
+                    {
+                        "role": "assistant",
+                        "providerID": "anthropic",
+                        "modelID": "claude-opus-4-6",
+                        "cost": 0.75,
+                        "tokens": {
+                            "input": 10000,
+                            "output": 2500,
+                            "cache": {"read": 0, "write": 0},
+                        },
+                        "time": {"created": now_ms - 4000, "completed": now_ms - 3000},
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        sqlite_result = runner.invoke(
+            cli,
+            [
+                "--no-remote",
+                "live",
+                "--source",
+                "sqlite",
+                "--pick",
+                "--no-color",
+            ],
+            input="\n",
+            env={"OCMONITOR_DATABASE_FILE": str(db_path)},
+        )
+        assert sqlite_result.exit_code == 0, sqlite_result.output
+        for expected in (
+            "claude-opus-4-6",
+            "1 main",
+            "12.5k",
+            "10k/",
+            "$0.75",
+            sql_main_id,
+        ):
+            assert expected in sqlite_result.output
+
+    def test_live_pick_no_eval_and_exclude_filters_sqlite_workflows(self, tmp_path):
+        import sqlite3
+        import time
+
+        runner = CliRunner()
+        db_path = tmp_path / "opencode_filter.db"
+        now_ms = int(time.time() * 1000)
+
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT)")
+        conn.execute(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT, time_created INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)"
+        )
+        conn.execute("INSERT INTO project VALUES ('p_eval', '/tmp/eval-harness', 'eval-harness')")
+        conn.execute("INSERT INTO project VALUES ('p_num', '/tmp/4201', '4201')")
+        conn.execute("INSERT INTO project VALUES ('p_app', '/workspace/my-app', 'my-app')")
+
+        conn.execute(
+            "INSERT INTO session VALUES ('ses_eval_title', 'p_eval', NULL, 'eval-harness batch', ?)",
+            (now_ms - 3000,),
+        )
+        conn.execute(
+            "INSERT INTO session VALUES ('ses_num_proj', 'p_num', NULL, 'Run 4201', ?)",
+            (now_ms - 2000,),
+        )
+        conn.execute(
+            "INSERT INTO session VALUES ('ses_real_app', 'p_app', NULL, 'Feature Work', ?)",
+            (now_ms - 1000,),
+        )
+
+        msg_payload = json.dumps(
+            {
+                "role": "assistant",
+                "providerID": "anthropic",
+                "modelID": "claude-opus-4-6",
+                "cost": 0.1,
+                "tokens": {"input": 100, "output": 50, "cache": {"read": 0, "write": 0}},
+                "time": {"created": now_ms - 500, "completed": now_ms - 400},
+            }
+        )
+        for idx, sid in enumerate(("ses_eval_title", "ses_num_proj", "ses_real_app")):
+            conn.execute(
+                "INSERT INTO message VALUES (?, ?, ?, ?)",
+                (f"m_{idx}", sid, now_ms - 500, msg_payload),
+            )
+        conn.commit()
+        conn.close()
+
+        result = runner.invoke(
+            cli,
+            [
+                "--no-remote",
+                "live",
+                "--source",
+                "sqlite",
+                "--pick",
+                "--no-eval",
+                "--no-color",
+            ],
+            input="\n",
+            env={"OCMONITOR_DATABASE_FILE": str(db_path)},
+        )
+        assert result.exit_code == 0, result.output
+        assert "ses_real_app" in result.output
+        assert "ses_eval_title" not in result.output
+        assert "ses_num_proj" not in result.output
+
+        # Also verify interactive 'e' toggle without --no-eval
+        interactive_result = runner.invoke(
+            cli,
+            [
+                "--no-remote",
+                "live",
+                "--source",
+                "sqlite",
+                "--pick",
+                "--no-color",
+            ],
+            input="e\n\n",
+            env={"OCMONITOR_DATABASE_FILE": str(db_path)},
+        )
+        assert interactive_result.exit_code == 0, interactive_result.output
+        assert "eval-harness/numeric" in interactive_result.output
+
+    def test_live_pick_last_limit_applies_after_exclude_filter(self, tmp_path):
+        import sqlite3
+        import time
+
+        runner = CliRunner()
+        db_path = tmp_path / "opencode_last_after_filter.db"
+        now_ms = int(time.time() * 1000)
+
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT)")
+        conn.execute(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT, time_created INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)"
+        )
+        conn.execute("INSERT INTO project VALUES ('p_eval', '/tmp/eval-harness', 'eval-harness')")
+        conn.execute("INSERT INTO project VALUES ('p_app', '/workspace/my-app', 'my-app')")
+
+        msg_payload = json.dumps(
+            {
+                "role": "assistant",
+                "providerID": "anthropic",
+                "modelID": "claude-opus-4-6",
+                "cost": 0.1,
+                "tokens": {"input": 100, "output": 50, "cache": {"read": 0, "write": 0}},
+                "time": {"created": now_ms - 100, "completed": now_ms - 50},
+            }
+        )
+
+        # 5 newer eval-harness sessions, 2 older real sessions
+        for i in range(5):
+            sid = f"ses_eval_{i}"
+            conn.execute(
+                "INSERT INTO session VALUES (?, 'p_eval', NULL, ?, ?)",
+                (sid, f"eval-harness #{i}", now_ms - (i + 1) * 1000),
+            )
+            conn.execute(
+                "INSERT INTO message VALUES (?, ?, ?, ?)",
+                (f"m_eval_{i}", sid, now_ms - (i + 1) * 1000, msg_payload),
+            )
+
+        for i in range(2):
+            sid = f"ses_real_{i}"
+            conn.execute(
+                "INSERT INTO session VALUES (?, 'p_app', NULL, ?, ?)",
+                (sid, f"Real Work #{i}", now_ms - (10 + i) * 1000),
+            )
+            conn.execute(
+                "INSERT INTO message VALUES (?, ?, ?, ?)",
+                (f"m_real_{i}", sid, now_ms - (10 + i) * 1000, msg_payload),
+            )
+
+        conn.commit()
+        conn.close()
+
+        result = runner.invoke(
+            cli,
+            [
+                "--no-remote",
+                "live",
+                "--source",
+                "sqlite",
+                "--pick",
+                "--last",
+                "2",
+                "-x",
+                "eval-harness",
+                "--no-color",
+            ],
+            input="\n",
+            env={"OCMONITOR_DATABASE_FILE": str(db_path)},
+        )
+        assert result.exit_code == 0, result.output
+        assert "ses_real_0" in result.output
+        assert "ses_real_1" in result.output
+        assert "ses_eval_0" not in result.output
+
 
 class TestMetricsCommand:
     """Tests for metrics CLI command."""

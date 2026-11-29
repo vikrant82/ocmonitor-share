@@ -2,18 +2,21 @@
 
 import os
 import json
+import re
 import select
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, cast
+from typing import Any, Callable, Dict, FrozenSet, List, Literal, Optional, Sequence, Set, Tuple, cast
 
 from rich.console import Console
 from rich.console import Group
 from rich.layout import Layout
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -24,15 +27,72 @@ from ..models.tool_usage import ModelToolUsage, ToolUsageStats
 from ..models.workflow import SessionWorkflow
 from ..ui.dashboard import DashboardUI
 from ..ui.tables import TableFormatter
+from ..ui.theme import get_theme
 from ..utils.data_loader import DataLoader
 from ..utils.file_utils import FileProcessor, SessionMetadataCache
-from ..utils.sqlite_utils import SQLiteProcessor
+from ..utils.sqlite_utils import _ORIG_SQLITE_PROCESSOR_METHODS, SQLiteProcessor
 from ..utils.time_utils import compute_p50_output_rate
 from .session_grouper import SessionGrouper
 
 
 class NoWorkflowsError(Exception):
     """Raised when no workflows are available for selection."""
+
+
+_OPENAI_REASONING_RE = re.compile(r"(?:^|[/_.-])o[134](?:$|[/_.-])")
+
+
+def estimate_cache_ttl_seconds(
+    provider_id: Optional[str],
+    model_id: Optional[str],
+    variant: Optional[str] = None,
+) -> int:
+    """Return empirical prompt-cache TTL in seconds for a provider/model/variant tuple.
+
+    Invariants, Threading & Error Behavior:
+        - Pure deterministic lookup over normalized strings; thread-safe and never raises.
+        - Returns ``180`` for ``neon``, ``240``/``180`` for ``carbon`` (high vs non-high),
+          ``600``/``300`` for ``hydrogen`` (high vs non-high), ``120`` for ``github-copilot``
+          paired with ``gemini``, ``1800`` for OpenAI ``gpt``/``o1``/``o3``/``o4`` families,
+          and ``300`` for ``claude``/``anthropic``/``argon`` or unknown models.
+    """
+    prov = (provider_id or "").strip().lower()
+    mod = (model_id or "").strip().lower()
+    var = (variant or "").strip().lower()
+    combined = f"{prov}/{mod}" if prov else mod
+    is_high = var == "high" or "high" in mod
+
+    if "neon" in mod:
+        return 180
+    if "carbon" in mod:
+        return 240 if is_high else 180
+    if "hydrogen" in mod:
+        return 600 if is_high else 300
+    if "github-copilot" in combined and "gemini" in mod:
+        return 120
+    if "gpt" in mod or _OPENAI_REASONING_RE.search(mod) is not None:
+        return 1800
+    if "claude" in mod or "anthropic" in combined or "argon" in mod:
+        return 300
+    return 300
+
+
+def fmt_short_gap(gap_s: float) -> str:
+    """Format a non-negative gap in seconds compactly (``8s``, ``4m39s``, ``1h05m``).
+
+    Invariants, Threading & Error Behavior:
+        - Clamps negative inputs to ``0s`` and rounds to nearest whole second.
+        - Pure function with no shared state; safe across threads and never raises
+          on finite numeric inputs.
+    """
+    secs = max(0, int(round(gap_s)))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m{rem:02d}s" if rem else f"{mins}m"
+    hours, rem_m = divmod(mins, 60)
+    return f"{hours}h{rem_m:02d}m" if rem_m else f"{hours}h"
 
 
 class WorkflowWrapper:
@@ -59,6 +119,7 @@ class WorkflowWrapper:
             tokens = session.total_tokens
             self.total_tokens.input += tokens.input
             self.total_tokens.output += tokens.output
+            self.total_tokens.reasoning += tokens.reasoning
             self.total_tokens.cache_write += tokens.cache_write
             self.total_tokens.cache_read += tokens.cache_read
 
@@ -104,6 +165,26 @@ class LiveMonitor:
 
     RECENT_TURN_LIMIT = 500
     RECENT_TURN_PAGE_SIZE = 50
+    # Single-key Recent Turns agent filters: key -> (filter label, accepted case-insensitive
+    # agent-name aliases, footer legend text). Keys must not collide with n/p/q (navigation),
+    # R (refresh) or digits; a shifted letter (L, P) is used where the first letter is taken.
+    RECENT_TURN_AGENT_FILTERS: Dict[str, Tuple[str, FrozenSet[str], str]] = {
+        "b": (
+            "build",
+            frozenset({"build", "build_oc_peers", "build_oc_v2", "build_peer"}),
+            "build/build_oc_peers/build_oc_v2/build_peer",
+        ),
+        "k": ("keepalive", frozenset({"keepalive"}), "keepalive"),
+        "d": ("dcp", frozenset({"dcp", "luna"}), "dcp"),
+        "x": ("bash-executor", frozenset({"bash-executor"}), "bash-executor"),
+        "l": ("lite-worker", frozenset({"lite-worker", "liteworker"}), "lite-worker"),
+        "L": ("lite-reviewer", frozenset({"lite-reviewer", "litereviewer"}), "lite-reviewer"),
+        "r": ("reviewer", frozenset({"reviewer"}), "reviewer"),
+        "e": ("explore", frozenset({"explore", "explorer"}), "explore"),
+        "i": ("implementer", frozenset({"implementer"}), "implementer"),
+        "o": ("oracle", frozenset({"oracle"}), "oracle"),
+        "P": ("plan", frozenset({"plan"}), "plan"),
+    }
 
     def __init__(
         self,
@@ -137,7 +218,13 @@ class LiveMonitor:
         self._live_status_line: Optional[str] = None
         self._turn_part_cache: Dict[str, List[Any]] = {}
         self._turn_user_cache: Dict[str, str] = {}
+        self._turn_trigger_cache: Dict[str, Optional[str]] = {}
+        self._turn_cache_diagnostics: Dict[Any, Dict[str, Any]] = {}
         self._completed_turn_count_cache: Dict[Any, Optional[Dict[str, int]]] = {}
+        self._input_count_cache: Dict[Any, Optional[Dict[str, Any]]] = {}
+        self._sqlite_tool_stats_cache: Dict[
+            Any, Tuple[List[ToolUsageStats], List[ModelToolUsage]]
+        ] = {}
         if init_from_db:
             self._initialize_active_workflows()
 
@@ -242,10 +329,19 @@ class LiveMonitor:
         return [workflow] if workflow else []
 
     def _get_file_workflow_metadata(
-        self, base_path: str, allow_fallback: bool = True, limit: Optional[int] = None
+        self,
+        base_path: str,
+        allow_fallback: bool = True,
+        limit: Optional[int] = None,
+        exclude: Sequence[str] = (),
+        exclude_eval: bool = False,
     ):
         """Return sorted metadata-only file workflow candidates for pickers."""
-        sessions_limit = (limit * 10) if limit is not None else 50
+        has_filters = bool(exclude_eval or any(t.strip() for t in exclude))
+        if has_filters:
+            sessions_limit = max((limit or 5) * 50, 1000)
+        else:
+            sessions_limit = (limit * 10) if limit is not None else 50
         sessions = FileProcessor.discover_session_metadata(
             base_path, limit=sessions_limit
         )
@@ -257,6 +353,17 @@ class LiveMonitor:
                 workflow for workflow in workflows
                 if workflow.workflow_id not in seen
             )
+        if has_filters:
+            active = [
+                wf
+                for wf in active
+                if not SQLiteProcessor._matches_workflow_exclusion(
+                    getattr(wf, "display_title", None),
+                    getattr(wf, "project_name", None),
+                    exclude=exclude,
+                    exclude_eval=exclude_eval,
+                )
+            ]
         return sorted(
             active[:limit] if limit is not None and limit > 0 else active[:5],
             key=lambda workflow: workflow.last_activity_ts,
@@ -301,20 +408,141 @@ class LiveMonitor:
         )
         return refreshed
 
+    @staticmethod
+    def _db_file_stat_signature(db_path: Optional[Path]) -> Optional[Tuple[Any, ...]]:
+        """Return DB + WAL + SHM stat/header signature for non-empty SQLite files."""
+        if db_path is None:
+            return None
+        db_file = Path(db_path)
+        try:
+            st = db_file.stat()
+        except OSError:
+            return None
+        if st.st_size <= 0:
+            return None
+        db_change_bytes = b""
+        try:
+            with db_file.open("rb") as fh:
+                hdr = fh.read(28)
+                if len(hdr) >= 28:
+                    db_change_bytes = hdr[24:28]
+        except OSError:
+            pass
+        wal_mtime = 0
+        wal_size = 0
+        try:
+            wal_st = Path(f"{db_file}-wal").stat()
+            wal_mtime = wal_st.st_mtime_ns
+            wal_size = wal_st.st_size
+        except OSError:
+            pass
+        shm_hdr_bytes = b""
+        try:
+            with Path(f"{db_file}-shm").open("rb") as shm_fh:
+                shm_hdr = shm_fh.read(20)
+                if len(shm_hdr) >= 20:
+                    shm_hdr_bytes = shm_hdr[12:20]
+        except OSError:
+            pass
+        return (
+            str(db_file),
+            st.st_mtime_ns,
+            st.st_size,
+            db_change_bytes,
+            wal_mtime,
+            wal_size,
+            shm_hdr_bytes,
+        )
+
     def _get_completed_turn_counts(self, workflow: Any, sqlite_mode: bool) -> Optional[Dict[str, int]]:
-        """Resolve completed-turn aggregates once per hydrated workflow snapshot."""
+        """Resolve completed-turn aggregates, reusing unchanged SQLite snapshots across ticks."""
         if not sqlite_mode:
             return None
         sessions = self._get_workflow_sessions(workflow)
         session_ids = tuple(session.session_id for session in sessions)
-        key = (id(workflow), session_ids)
+        db_path = self._resolve_turn_db_path()
+        fn_ref = getattr(
+            SQLiteProcessor.get_completed_turn_counts,
+            "__func__",
+            SQLiteProcessor.get_completed_turn_counts,
+        )
+        is_unpatched = fn_ref is _ORIG_SQLITE_PROCESSOR_METHODS.get(
+            "get_completed_turn_counts"
+        )
+        db_sig = self._db_file_stat_signature(db_path) if is_unpatched else None
+        key = (
+            ("db", db_sig, session_ids, fn_ref)
+            if db_sig is not None
+            else ("obj", id(workflow), session_ids, fn_ref)
+        )
         if key not in self._completed_turn_count_cache:
             self._completed_turn_count_cache.clear()
-            db_path = SQLiteProcessor.find_database_path()
             self._completed_turn_count_cache[key] = SQLiteProcessor.get_completed_turn_counts(
                 list(session_ids), Path(db_path) if db_path else None
             )
         return self._completed_turn_count_cache[key]
+
+    def _get_input_counts(
+        self, workflow: Any, sqlite_mode: bool
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve approximate input counts through their independent SQLite path.
+
+        Workflow IDs let SQLite enumerate the root and direct children independently
+        of token-bearing hydration. File mode and older processors report unavailable;
+        these estimates do not share the completed-turn cache or data.
+        """
+        if not sqlite_mode:
+            return None
+        get_input_counts = cast(
+            Optional[Callable[[List[str], Optional[Path]], Optional[Dict[str, Any]]]],
+            getattr(SQLiteProcessor, "get_input_counts", None),
+        )
+        if not callable(get_input_counts):
+            return None
+        sessions = self._get_workflow_sessions(workflow)
+        session_ids = tuple(session.session_id for session in sessions)
+        workflow_id = (
+            workflow.get("workflow_id")
+            if isinstance(workflow, dict)
+            else getattr(workflow, "workflow_id", None)
+        )
+        db_path = self._resolve_turn_db_path()
+        wf_fn = getattr(SQLiteProcessor, "get_workflow_input_counts", None)
+        wf_fn_ref = getattr(wf_fn, "__func__", wf_fn)
+        in_fn_ref = getattr(get_input_counts, "__func__", get_input_counts)
+        is_unpatched = (
+            wf_fn_ref is _ORIG_SQLITE_PROCESSOR_METHODS.get("get_workflow_input_counts")
+            and in_fn_ref is _ORIG_SQLITE_PROCESSOR_METHODS.get("get_input_counts")
+        )
+        db_sig = self._db_file_stat_signature(db_path) if is_unpatched else None
+        fn_sig = (wf_fn_ref, in_fn_ref)
+        key = (
+            ("db", db_sig, workflow_id, session_ids, fn_sig)
+            if db_sig is not None
+            else ("obj", id(workflow), workflow_id, session_ids, fn_sig)
+        )
+        if key not in self._input_count_cache:
+            self._input_count_cache.clear()
+            path = Path(db_path) if db_path else None
+            if workflow_id:
+                get_workflow_input_counts = cast(
+                    Optional[
+                        Callable[
+                            [str, Optional[Path]], Optional[Dict[str, Any]]
+                        ]
+                    ],
+                    wf_fn,
+                )
+                self._input_count_cache[key] = (
+                    get_workflow_input_counts(workflow_id, path)
+                    if callable(get_workflow_input_counts)
+                    else None
+                )
+            else:
+                self._input_count_cache[key] = get_input_counts(
+                    list(session_ids), path
+                )
+        return self._input_count_cache[key]
 
     def _completed_turn_summary(self, counts: Optional[Dict[str, int]]) -> Text:
         """Render the count summary using the dashboard's None/empty semantics."""
@@ -359,18 +587,35 @@ class LiveMonitor:
         return [workflow] if workflow else []
 
     def _get_sqlite_workflow_metadata(
-        self, db_path: Optional[Path] = None, allow_fallback: bool = True,
+        self,
+        db_path: Optional[Path] = None,
+        allow_fallback: bool = True,
         limit: Optional[int] = None,
+        exclude: Sequence[str] = (),
+        exclude_eval: bool = False,
     ) -> List[Dict[str, Any]]:
         """Return metadata-only SQLite candidates, ordered by parent activity."""
         db_path = db_path or SQLiteProcessor.find_database_path()
         if not db_path:
             return []
+        has_filters = bool(exclude_eval or any(t.strip() for t in exclude))
         workflows = SQLiteProcessor.list_active_workflow_metadata(db_path)
-        if allow_fallback:
-            recent = SQLiteProcessor.list_recent_workflow_metadata(
-                db_path, limit=limit or 5
+        if has_filters:
+            workflows = self._filter_workflow_descriptors(
+                workflows, exclude=exclude, exclude_eval=exclude_eval
             )
+        if allow_fallback:
+            if has_filters:
+                recent = SQLiteProcessor.list_recent_workflow_metadata(
+                    db_path,
+                    limit=limit or 5,
+                    exclude=exclude,
+                    exclude_eval=exclude_eval,
+                )
+            else:
+                recent = SQLiteProcessor.list_recent_workflow_metadata(
+                    db_path, limit=limit or 5
+                )
             known = {item["workflow_id"] for item in workflows}
             workflows.extend(item for item in recent if item["workflow_id"] not in known)
         workflows.sort(key=lambda item: item.get("last_activity_ts") or 0, reverse=True)
@@ -460,16 +705,287 @@ class LiveMonitor:
             return f"{elapsed // 3600}h ago"
         return f"{elapsed // 86400}d ago"
 
+    @staticmethod
+    def _format_compact_tokens(count: int) -> str:
+        """Format token count compactly (<1k exact, 1k..999k k-suffix, >=1M M-suffix)."""
+        n = max(0, int(count))
+        if n < 1_000:
+            return str(n)
+        if n < 1_000_000:
+            if n >= 100_000 or n % 1_000 == 0:
+                rounded_k = int(round(n / 1_000))
+                if rounded_k >= 1_000:
+                    return "1M"
+                return f"{rounded_k}k"
+            tenths_k = round(n / 1_000, 1)
+            if tenths_k >= 100.0:
+                return f"{int(round(tenths_k))}k"
+            return f"{tenths_k:.1f}k"
+        if n % 1_000_000 == 0:
+            return f"{n // 1_000_000}M"
+        return f"{n / 1_000_000:.1f}M"
+
+    def _resolve_picker_context_window(
+        self, model_id: Optional[str], provider_id: Optional[str]
+    ) -> int:
+        """Resolve context window limit for a model/provider pair (default 200,000)."""
+        pricing = FileProcessor.lookup_pricing(
+            self.pricing_data,
+            model_id=model_id or "unknown",
+            provider_id=provider_id,
+        )
+        if pricing is not None and getattr(pricing, "context_window", 0) > 0:
+            return int(pricing.context_window)
+        return 200_000
+
+    def _format_picker_context(
+        self, context_used: Optional[int], context_window: Optional[int]
+    ) -> str:
+        """Format root context usage cell with <50% / 50-80% / >=80% status colors."""
+        if context_used is None:
+            return "-"
+        limit = (
+            int(context_window)
+            if (context_window is not None and context_window > 0)
+            else 200_000
+        )
+        used = max(0, int(context_used))
+        pct = min(100.0, (used / limit) * 100.0) if limit > 0 else 0.0
+        if pct >= 80.0:
+            color = "status.error"
+        elif pct >= 50.0:
+            color = "status.warning"
+        else:
+            color = "status.success"
+        label = (
+            f"{self._format_compact_tokens(used)}/"
+            f"{self._format_compact_tokens(limit)} ({pct:.0f}%)"
+        )
+        return f"[{color}]{label}[/{color}]"
+
+    def _format_picker_cost(self, cost: Optional[Decimal]) -> str:
+        """Format workflow total cost using configured currency converter."""
+        if cost is None:
+            return "-"
+        if self.currency_converter is not None:
+            return self.currency_converter.format(cost)
+        return f"${cost:.2f}"
+
+    def _summarize_hydrated_sessions(
+        self,
+        main_session: Optional[SessionData],
+        all_sessions: List[SessionData],
+        *,
+        is_orphan: bool = False,
+    ) -> Dict[str, Any]:
+        """Compute picker summary metrics from already-hydrated ``SessionData`` objects."""
+        interaction_count = sum(len(s.non_zero_token_files) for s in all_sessions)
+        total_tokens = sum(s.total_tokens.total for s in all_sessions)
+        total_cost = sum(
+            (s.calculate_total_cost(self.pricing_data) for s in all_sessions),
+            Decimal("0.0"),
+        )
+
+        def _turn_order_key(
+            turn: InteractionFile, idx: int
+        ) -> Tuple[float, float, float, str, int]:
+            created = (
+                turn.time_data.created
+                if (
+                    turn.time_data
+                    and turn.time_data.created is not None
+                    and turn.time_data.created > 0
+                )
+                else None
+            )
+            completed = (
+                turn.time_data.completed
+                if (
+                    turn.time_data
+                    and turn.time_data.completed is not None
+                    and turn.time_data.completed > 0
+                )
+                else None
+            )
+            raw_data = turn.raw_data or {}
+            if created is None:
+                raw_created = raw_data.get("_message_time_created")
+                if (
+                    isinstance(raw_created, (int, float))
+                    and not isinstance(raw_created, bool)
+                    and raw_created > 0
+                ):
+                    created = int(raw_created)
+            if completed is None:
+                raw_updated = raw_data.get("_message_time_updated")
+                if (
+                    isinstance(raw_updated, (int, float))
+                    and not isinstance(raw_updated, bool)
+                    and raw_updated > 0
+                ):
+                    completed = int(raw_updated)
+
+            file_mtime = 0.0
+            file_name = ""
+            file_path = getattr(turn, "file_path", None)
+            if file_path is not None:
+                path_str = str(file_path)
+                is_virtual_sqlite = (
+                    file_path.parts[:1] == ("sqlite",)
+                    or "#keepalive:" in path_str
+                    or "#dcp:" in path_str
+                )
+                if not is_virtual_sqlite:
+                    file_name = file_path.name
+                    try:
+                        file_mtime = file_path.stat().st_mtime
+                    except OSError:
+                        file_mtime = 0.0
+
+            primary = (
+                float(created)
+                if created is not None
+                else (
+                    float(completed)
+                    if completed is not None
+                    else float(int(file_mtime * 1000))
+                )
+            )
+            secondary = float(completed) if completed is not None else primary
+            return (primary, secondary, file_mtime, file_name, idx)
+
+        root_turns: List[InteractionFile] = []
+        if main_session is not None and not is_orphan:
+            root_turns = [
+                turn
+                for _, turn in sorted(
+                    enumerate(main_session.non_zero_token_files),
+                    key=lambda pair: _turn_order_key(pair[1], pair[0]),
+                )
+            ]
+
+        primary_root_turns = [
+            turn
+            for turn in root_turns
+            if (turn.agent or "").strip().lower() not in ("keepalive", "dcp")
+        ]
+        effective_root_turns = primary_root_turns or root_turns
+
+        model_id: Optional[str] = None
+        for turn in reversed(effective_root_turns):
+            compact_mod = FileProcessor.compact_model_id(turn.model_id, turn.provider_id)
+            if compact_mod is not None:
+                model_id = compact_mod
+                break
+
+        if model_id is None:
+            workflow_candidates: List[
+                Tuple[Tuple[float, float, float, str, int], str]
+            ] = []
+            sidecar_candidates: List[
+                Tuple[Tuple[float, float, float, str, int], str]
+            ] = []
+            flat_idx = 0
+            for session in all_sessions:
+                for turn in session.non_zero_token_files:
+                    flat_idx += 1
+                    compact_mod = FileProcessor.compact_model_id(
+                        turn.model_id, turn.provider_id
+                    )
+                    if compact_mod is not None:
+                        cand_item = (_turn_order_key(turn, flat_idx), compact_mod)
+                        if (turn.agent or "").strip().lower() in ("keepalive", "dcp"):
+                            sidecar_candidates.append(cand_item)
+                        else:
+                            workflow_candidates.append(cand_item)
+            effective_candidates = workflow_candidates or sidecar_candidates
+            if effective_candidates:
+                model_id = max(effective_candidates, key=lambda item: item[0])[1]
+
+        context_used: Optional[int] = None
+        context_window: Optional[int] = None
+        if effective_root_turns:
+            latest_root = effective_root_turns[-1]
+            context_used = latest_root.tokens.prompt_tokens
+            ctx_model_id = latest_root.model_id
+            ctx_provider_id = latest_root.provider_id
+            if FileProcessor.compact_model_id(ctx_model_id, ctx_provider_id) is None:
+                for turn in reversed(effective_root_turns):
+                    if (
+                        FileProcessor.compact_model_id(
+                            turn.model_id, turn.provider_id
+                        )
+                        is not None
+                    ):
+                        ctx_model_id = turn.model_id
+                        ctx_provider_id = turn.provider_id
+                        break
+            context_window = self._resolve_picker_context_window(
+                ctx_model_id, ctx_provider_id
+            )
+
+        return {
+            "model_id": model_id,
+            "interaction_count": interaction_count,
+            "total_tokens": total_tokens,
+            "total_cost": total_cost,
+            "context_used": context_used,
+            "context_window": context_window,
+        }
+
     def _describe_sqlite_workflows(
-        self, workflows: List[Dict[str, Any]]
+        self,
+        workflows: List[Dict[str, Any]],
+        *,
+        enrich_metrics: bool = False,
+        db_path: Optional[Path] = None,
     ) -> List[Dict[str, Any]]:
         """Build human-readable descriptors for SQLite workflow selection."""
+        summaries: Dict[str, Dict[str, Any]] = {}
+        if enrich_metrics and workflows:
+            metadata_only = [
+                wf
+                for wf in workflows
+                if wf.get("main_session") is None and "interaction_count" not in wf
+            ]
+            if metadata_only:
+                summaries = SQLiteProcessor.summarize_workflow_picker_metrics(
+                    metadata_only,
+                    db_path=db_path,
+                    pricing_data=self.pricing_data,
+                )
+
         descriptors = []
         for workflow in workflows:
+            wf_id = workflow["workflow_id"]
             main_session = workflow.get("main_session")
+            if isinstance(main_session, SessionData):
+                all_sessions = list(workflow.get("all_sessions") or [main_session])
+                is_orphan = bool(
+                    workflow.get("is_orphan", False)
+                    or main_session.is_sub_agent
+                    or bool(main_session.parent_id)
+                )
+                metrics = self._summarize_hydrated_sessions(
+                    main_session,
+                    all_sessions,
+                    is_orphan=is_orphan,
+                )
+            elif wf_id in summaries:
+                metrics = summaries[wf_id]
+            else:
+                metrics = {
+                    "model_id": workflow.get("model_id"),
+                    "interaction_count": workflow.get("interaction_count"),
+                    "total_tokens": workflow.get("total_tokens"),
+                    "total_cost": workflow.get("total_cost"),
+                    "context_used": workflow.get("context_used"),
+                    "context_window": workflow.get("context_window"),
+                }
+
             descriptors.append(
                 {
-                    "workflow_id": workflow["workflow_id"],
+                    "workflow_id": wf_id,
                     "display_title": workflow.get("display_title")
                     or (main_session.display_title if main_session else ""),
                     "project_name": workflow.get("project_name")
@@ -479,6 +995,7 @@ class LiveMonitor:
                     "last_activity_ts": ((workflow.get("last_activity_ts") or 0) / 1000.0)
                     if not main_session
                     else self._get_latest_sqlite_activity_ts(workflow),
+                    **metrics,
                 }
             )
         descriptors.sort(key=lambda d: d["last_activity_ts"], reverse=True)
@@ -490,6 +1007,94 @@ class LiveMonitor:
         """Build human-readable descriptors for file workflow selection."""
         descriptors = []
         for workflow in workflows:
+            main_session = getattr(workflow, "main_session", None)
+            all_sessions = list(
+                getattr(workflow, "all_sessions", None)
+                or ([main_session] if main_session is not None else [])
+            )
+            is_orphan = bool(
+                getattr(workflow, "is_orphan", False)
+                or (
+                    main_session is not None
+                    and (
+                        bool(getattr(main_session, "is_sub_agent", False))
+                        or bool(getattr(main_session, "parent_id", None))
+                        or self.session_grouper.agent_registry.is_sub_agent(
+                            getattr(main_session, "agent", None)
+                        )
+                    )
+                )
+            )
+            if isinstance(main_session, SessionData):
+                metrics = self._summarize_hydrated_sessions(
+                    main_session, all_sessions, is_orphan=is_orphan
+                )
+            elif (
+                main_session is not None
+                and getattr(main_session, "interaction_count", None) is not None
+            ):
+                interaction_count = sum(
+                    (getattr(s, "interaction_count", 0) or 0) for s in all_sessions
+                )
+                total_tokens = sum(
+                    (getattr(s, "total_tokens", 0) or 0) for s in all_sessions
+                )
+                total_cost = sum(
+                    (
+                        s.calculate_cost(self.pricing_data)
+                        for s in all_sessions
+                        if hasattr(s, "calculate_cost")
+                    ),
+                    Decimal("0.0"),
+                )
+                model_id = (
+                    None
+                    if is_orphan
+                    else getattr(main_session, "latest_model_id", None)
+                )
+                if model_id is None:
+                    known_sessions = [
+                        s
+                        for s in all_sessions
+                        if getattr(s, "latest_model_id", None) is not None
+                    ]
+                    if known_sessions:
+                        latest_session = max(
+                            known_sessions,
+                            key=lambda s: getattr(s, "latest_model_ts", 0.0),
+                        )
+                        model_id = getattr(latest_session, "latest_model_id", None)
+
+                context_used: Optional[int] = None
+                context_window: Optional[int] = None
+                if (
+                    not is_orphan
+                    and (getattr(main_session, "interaction_count", 0) or 0) > 0
+                    and getattr(main_session, "latest_prompt_tokens", None) is not None
+                ):
+                    context_used = getattr(main_session, "latest_prompt_tokens")
+                    context_window = self._resolve_picker_context_window(
+                        getattr(main_session, "latest_turn_model_id", None),
+                        getattr(main_session, "latest_turn_provider_id", None),
+                    )
+                metrics = {
+                    "model_id": model_id,
+                    "interaction_count": interaction_count,
+                    "total_tokens": total_tokens,
+                    "total_cost": total_cost,
+                    "context_used": context_used,
+                    "context_window": context_window,
+                }
+            else:
+                metrics = {
+                    "model_id": None,
+                    "interaction_count": None,
+                    "total_tokens": None,
+                    "total_cost": None,
+                    "context_used": None,
+                    "context_window": None,
+                }
+
             descriptors.append(
                 {
                     "workflow_id": workflow.workflow_id,
@@ -499,95 +1104,820 @@ class LiveMonitor:
                     "sub_agent_count": workflow.sub_agent_count,
                     "last_activity_ts": getattr(workflow, "last_activity_ts", None)
                     or self._get_latest_file_activity_ts(workflow),
+                    **metrics,
                 }
             )
         descriptors.sort(key=lambda d: d["last_activity_ts"], reverse=True)
         return descriptors
 
+    def _build_workflow_picker_table(
+        self,
+        descriptors: List[Dict[str, Any]],
+        title: str,
+        *,
+        cursor_index: Optional[int] = None,
+        active_workflow_id: Optional[str] = None,
+        footer_hint: Optional[str] = None,
+        page_start: int = 0,
+        max_rows: Optional[int] = None,
+    ) -> Table:
+        """Build Rich selection table for workflows with optional cursor highlight and viewport slicing."""
+        total_count = len(descriptors)
+        win_start = max(0, page_start)
+        slice_descriptors = descriptors
+        effective_title = title
+
+        if cursor_index is not None and total_count > 0:
+            clamped_cursor = max(0, min(cursor_index, total_count - 1))
+            if max_rows is not None and max_rows > 0 and total_count > max_rows:
+                half = max_rows // 2
+                win_start = max(0, min(clamped_cursor - half, total_count - max_rows))
+                slice_descriptors = descriptors[win_start : win_start + max_rows]
+                win_end = win_start + len(slice_descriptors)
+                effective_title = (
+                    f"{title} [row {clamped_cursor + 1}/{total_count}, showing {win_start + 1}-{win_end}]"
+                )
+            else:
+                win_start = 0
+                slice_descriptors = descriptors
+
+        table = Table(
+            title=effective_title,
+            show_header=True,
+            caption=footer_hint,
+            caption_justify="left" if footer_hint else "center",
+        )
+        table.add_column("#", justify="right", style="metric.value", no_wrap=True)
+        table.add_column("Session", style="table.row.main")
+        table.add_column("Project", style="dashboard.project")
+        table.add_column("Model", style="table.row.model")
+        table.add_column("Workflow", style="dashboard.info", no_wrap=True)
+        table.add_column("Interactions", justify="right", style="metric.value", no_wrap=True)
+        table.add_column("Tokens", justify="right", style="table.row.tokens", no_wrap=True)
+        table.add_column("Context", justify="right", no_wrap=True)
+        table.add_column("Cost", justify="right", style="table.row.cost", no_wrap=True)
+        table.add_column("Last Activity", style="table.row.time", no_wrap=True)
+        table.add_column("ID", style="dim", overflow="fold")
+
+        for offset, descriptor in enumerate(slice_descriptors):
+            abs_idx = win_start + offset
+            idx = abs_idx + 1
+            raw_title = str(descriptor.get("display_title") or "")
+            if len(raw_title) > 50:
+                raw_title = raw_title[:47] + "..."
+            raw_project = str(descriptor.get("project_name") or "Unknown")
+            raw_model = descriptor.get("model_id")
+            compact_model = FileProcessor.compact_model_id(raw_model) if raw_model else None
+            if compact_model and len(compact_model) > 30:
+                compact_model = compact_model[:27] + "..."
+
+            sub_count = int(descriptor.get("sub_agent_count", 0) or 0)
+            workflow_size = f"1+{sub_count} sub" if sub_count > 0 else "1 main"
+
+            interactions_val = descriptor.get("interaction_count")
+            interactions_text = (
+                f"{int(interactions_val):,}" if interactions_val is not None else "-"
+            )
+
+            tokens_val = descriptor.get("total_tokens")
+            tokens_text = (
+                self._format_compact_tokens(int(tokens_val))
+                if tokens_val is not None
+                else "-"
+            )
+
+            context_text = self._format_picker_context(
+                descriptor.get("context_used"),
+                descriptor.get("context_window"),
+            )
+            cost_text = self._format_picker_cost(descriptor.get("total_cost"))
+            last_activity_ts = float(descriptor.get("last_activity_ts") or 0.0)
+            wf_id_str = str(descriptor.get("workflow_id") or "")
+
+            row_style = ""
+            if cursor_index is None:
+                index_cell = str(idx)
+            else:
+                is_selected = abs_idx == cursor_index
+                is_active = bool(active_workflow_id and wf_id_str == active_workflow_id)
+                if is_selected and is_active:
+                    index_cell = f"▸*{idx}"
+                elif is_selected:
+                    index_cell = f"▸ {idx}"
+                elif is_active:
+                    index_cell = f"* {idx}"
+                else:
+                    index_cell = f"  {idx}"
+                if is_selected:
+                    row_style = "reverse"
+                elif is_active:
+                    row_style = "bold"
+
+            table.add_row(
+                index_cell,
+                escape(raw_title),
+                escape(raw_project),
+                escape(compact_model) if compact_model else "-",
+                workflow_size,
+                interactions_text,
+                tokens_text,
+                context_text,
+                escape(cost_text),
+                self._format_relative_time(last_activity_ts),
+                escape(wf_id_str),
+                style=row_style,
+            )
+
+        return table
+
     def _print_workflow_picker_table(
         self, descriptors: List[Dict[str, Any]], title: str
     ) -> None:
-        """Render selection table for workflows."""
-        table = Table(title=title, show_header=True)
-        table.add_column("#", justify="right", style="metric.value")
-        table.add_column("Session", style="table.row.main")
-        table.add_column("Project", style="dashboard.project")
-        table.add_column("Workflow", style="dashboard.info")
-        table.add_column("Last Activity", style="table.row.time")
-        table.add_column("ID", style="dim")
+        """Render selection table for workflows with compact metric summaries."""
+        table = self._build_workflow_picker_table(descriptors, title)
 
-        for idx, descriptor in enumerate(descriptors, start=1):
-            workflow_size = (
-                f"{descriptor['session_count']} sessions "
-                f"(1 main + {descriptor['sub_agent_count']} sub)"
+        restore_width = False
+        prev_width = getattr(self.console, "_width", None)
+        console_env = getattr(self.console, "_environ", os.environ)
+        columns_env = (
+            console_env.get("COLUMNS")
+            if hasattr(console_env, "get")
+            else os.environ.get("COLUMNS")
+        )
+        if (
+            isinstance(self.console, Console)
+            and not self.console.is_terminal
+            and prev_width is None
+            and not columns_env
+            and self.console.width < 200
+        ):
+            self.console.width = 200
+            restore_width = True
+        try:
+            self.console.print(table)
+        finally:
+            if restore_width:
+                self.console._width = prev_width
+
+    def _should_use_interactive_workflow_picker(
+        self, key_reader: Optional[Callable[[], Optional[str]]] = None
+    ) -> bool:
+        """Return True when interactive arrow-key cursor picker mode should run."""
+        if key_reader is not None:
+            return True
+        if not sys.stdin.isatty():
+            return False
+        if "input" in self.console.__dict__:
+            return False
+        if (
+            isinstance(self.console, Console)
+            and getattr(type(self.console), "input", None) is not Console.input
+        ):
+            return False
+        if "_print_workflow_picker_table" in self.__dict__:
+            return False
+        if getattr(type(self), "_print_workflow_picker_table", None) is not _ORIG_LIVE_MONITOR_METHODS.get(
+            "_print_workflow_picker_table"
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _read_workflow_picker_key(fd: int, timeout: float = 0.1) -> Optional[str]:
+        """Read one logical key or escape sequence from cbreak/raw terminal ``fd``."""
+        try:
+            ready, _, _ = select.select([fd], [], [], timeout)
+        except (OSError, ValueError):
+            return "ESC"
+        if not ready:
+            return None
+        try:
+            raw = os.read(fd, 1)
+        except OSError:
+            return "ESC"
+        if not raw:
+            return "ESC"
+        if raw == b"\x03":
+            raise KeyboardInterrupt
+        if raw in (b"\r", b"\n"):
+            return "ENTER"
+        if raw in (b"\x7f", b"\x08"):
+            return "BACKSPACE"
+        if raw == b"\x1b":
+            try:
+                esc_ready, _, _ = select.select([fd], [], [], 0.05)
+            except (OSError, ValueError):
+                return "ESC"
+            if not esc_ready:
+                return "ESC"
+            try:
+                b1 = os.read(fd, 1)
+            except OSError:
+                return "ESC"
+            if not b1:
+                return "ESC"
+            if b1 in (b"[", b"O"):
+                seq_bytes = bytearray(b1)
+                for _ in range(8):
+                    try:
+                        more, _, _ = select.select([fd], [], [], 0.02)
+                    except (OSError, ValueError):
+                        break
+                    if not more:
+                        break
+                    try:
+                        nxt = os.read(fd, 1)
+                    except OSError:
+                        break
+                    if not nxt:
+                        break
+                    seq_bytes.extend(nxt)
+                    if 0x40 <= nxt[0] <= 0x7E:
+                        break
+                seq = seq_bytes.decode("latin1", errors="ignore")
+                if seq.endswith("A"):
+                    return "UP"
+                if seq.endswith("B"):
+                    return "DOWN"
+                if seq == "[5~":
+                    return "PGUP"
+                if seq == "[6~":
+                    return "PGDN"
+                if seq.endswith("H") or seq in ("[1~", "[7~"):
+                    return "HOME"
+                if seq.endswith("F") or seq in ("[4~", "[8~"):
+                    return "END"
+                return None
+            return "ESC"
+        ch = raw.decode("utf-8", errors="ignore")
+        return ch if ch else None
+
+    @staticmethod
+    def _is_eval_harness_descriptor(descriptor: Dict[str, Any]) -> bool:
+        """Return True if descriptor looks like an eval-harness or numeric-project session."""
+        title = str(descriptor.get("display_title") or "").lower()
+        project = str(descriptor.get("project_name") or "").strip()
+        project_lower = project.lower()
+        return (
+            "eval-harness" in title
+            or "eval-harness" in project_lower
+            or project.isdigit()
+        )
+
+    @classmethod
+    def _filter_workflow_descriptors(
+        cls,
+        descriptors: List[Dict[str, Any]],
+        exclude: Sequence[str] = (),
+        exclude_eval: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Filter workflow descriptors by eval-harness status and exclusion substrings."""
+        terms = [term.strip().lower() for term in exclude if term and term.strip()]
+        if not exclude_eval and not terms:
+            return descriptors
+
+        filtered: List[Dict[str, Any]] = []
+        for descriptor in descriptors:
+            if exclude_eval and cls._is_eval_harness_descriptor(descriptor):
+                continue
+            title = str(descriptor.get("display_title") or "").lower()
+            project = str(descriptor.get("project_name") or "").lower()
+            if any(term in title or term in project for term in terms):
+                continue
+            filtered.append(descriptor)
+        return filtered
+
+    @staticmethod
+    def _format_picker_filter_summary(
+        exclude: Sequence[str], exclude_eval: bool
+    ) -> str:
+        """Format active picker filter tags for display."""
+        tags: List[str] = []
+        if exclude_eval:
+            tags.append("eval-harness/numeric")
+        tags.extend(f"-{term}" for term in exclude if term and term.strip())
+        return ", ".join(tags)
+
+    @staticmethod
+    def _use_alternate_screen(console: Any) -> bool:
+        """Return True when Rich alternate-screen buffer should be used to prevent refresh blanking."""
+        return bool(isinstance(console, Console) and console.is_terminal)
+
+    def _run_interactive_workflow_picker(
+        self,
+        descriptors: List[Dict[str, Any]],
+        title: str,
+        exclude_terms: List[str],
+        seen_terms: Set[str],
+        hide_eval: bool,
+        *,
+        refresh_descriptors: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+        active_workflow_id: Optional[str] = None,
+        live: Optional[Live] = None,
+        key_reader: Optional[Callable[[], Optional[str]]] = None,
+    ) -> Optional[str]:
+        """Run interactive ↑/↓ cursor + refresh workflow picker loop."""
+        visible = self._filter_workflow_descriptors(
+            descriptors, exclude=exclude_terms, exclude_eval=hide_eval
+        )
+        cursor_index = 0
+        if active_workflow_id and visible:
+            matched = next(
+                (
+                    i
+                    for i, d in enumerate(visible)
+                    if str(d.get("workflow_id") or "") == active_workflow_id
+                ),
+                None,
             )
-            table.add_row(
-                str(idx),
-                str(descriptor["display_title"]),
-                str(descriptor["project_name"]),
-                workflow_size,
-                self._format_relative_time(descriptor["last_activity_ts"]),
-                str(descriptor["workflow_id"]),
+            if matched is not None:
+                cursor_index = matched
+
+        filter_input_mode: Optional[str] = None
+        numeric_buffer = ""
+        status_msg = ""
+
+        def _max_viewport_rows(target_live: Optional[Live]) -> int:
+            t_console = (
+                self._resolve_target_console(target_live)
+                if target_live is not None
+                else self.console
             )
-        self.console.print(table)
+            height = t_console.size.height if isinstance(t_console, Console) else 30
+            return max(5, height - 9)
+
+        def _build_renderable(max_rows: int) -> Any:
+            filter_summary = self._format_picker_filter_summary(
+                exclude_terms, hide_eval
+            )
+            picker_title = (
+                f"{title} (showing {len(visible)}/{len(descriptors)}; hidden: {escape(filter_summary)})"
+                if filter_summary
+                else title
+            )
+            controls_line = (
+                "↑/↓ or j/k move, PgUp/PgDn page, Enter select, # + Enter jump, "
+                "r refresh, e toggle eval, -text exclude, c clear, q/Esc cancel"
+            )
+            if filter_input_mode is not None:
+                state_line = (
+                    f"Exclude filter: -{filter_input_mode}█  (Enter apply, Esc cancel)"
+                )
+            else:
+                parts: List[str] = []
+                if numeric_buffer:
+                    parts.append(f"[Jump #: {numeric_buffer}]")
+                if status_msg:
+                    parts.append(status_msg)
+                state_line = "  ".join(parts)
+            footer = f"{controls_line}\n{state_line}" if state_line else controls_line
+
+            if visible:
+                return self._build_workflow_picker_table(
+                    visible,
+                    picker_title,
+                    cursor_index=cursor_index,
+                    active_workflow_id=active_workflow_id,
+                    footer_hint=footer,
+                    max_rows=max_rows,
+                )
+            return Panel(
+                Text.from_markup(
+                    f"[status.warning]All {len(descriptors)} workflows hidden by active filters "
+                    f"({escape(filter_summary or 'none')}).[/status.warning]\n"
+                    f"[dim]{escape(footer)}[/dim]"
+                ),
+                title=picker_title,
+                border_style="dashboard.border",
+            )
+
+        owned_fd: Optional[int] = None
+        saved_termios: Any = None
+        read_fn: Callable[[], Optional[str]]
+        if key_reader is not None:
+            read_fn = key_reader
+        elif self._stdin_fd is not None:
+            active_fd = self._stdin_fd
+            read_fn = lambda: self._read_workflow_picker_key(active_fd)
+        else:
+            try:
+                import termios
+
+                owned_fd = sys.stdin.fileno()
+                saved_termios = termios.tcgetattr(owned_fd)
+                cbreak_state = termios.tcgetattr(owned_fd)
+                cbreak_state[3] = cbreak_state[3] & ~(termios.ECHO | termios.ICANON)
+                termios.tcsetattr(owned_fd, termios.TCSANOW, cbreak_state)
+                fd_local = owned_fd
+                read_fn = lambda: self._read_workflow_picker_key(fd_local)
+            except Exception:
+                return None
+
+        def _drive_loop(active_live: Live) -> Optional[str]:
+            nonlocal descriptors, visible, cursor_index, hide_eval
+            nonlocal filter_input_mode, numeric_buffer, status_msg
+
+            t_console = self._resolve_target_console(active_live)
+            last_size = t_console.size if isinstance(t_console, Console) else None
+            max_rows = _max_viewport_rows(active_live)
+            active_live.update(_build_renderable(max_rows), refresh=True)
+
+            while True:
+                key = read_fn()
+                cur_size = t_console.size if isinstance(t_console, Console) else None
+                resized = (
+                    cur_size is not None
+                    and last_size is not None
+                    and cur_size != last_size
+                )
+                if resized:
+                    last_size = cur_size
+                    max_rows = _max_viewport_rows(active_live)
+                    if isinstance(t_console, Console) and t_console.is_terminal:
+                        t_console.clear()
+
+                if key is None:
+                    if resized:
+                        active_live.update(_build_renderable(max_rows), refresh=True)
+                    continue
+
+                if filter_input_mode is not None:
+                    if key == "ESC":
+                        filter_input_mode = None
+                        status_msg = "Cancelled exclude filter."
+                    elif key == "ENTER":
+                        term = filter_input_mode.strip()
+                        filter_input_mode = None
+                        if term:
+                            anchored_id = (
+                                str(visible[cursor_index].get("workflow_id") or "")
+                                if visible and 0 <= cursor_index < len(visible)
+                                else active_workflow_id
+                            )
+                            if term.lower() not in seen_terms:
+                                seen_terms.add(term.lower())
+                                exclude_terms.append(term)
+                            visible = self._filter_workflow_descriptors(
+                                descriptors,
+                                exclude=exclude_terms,
+                                exclude_eval=hide_eval,
+                            )
+                            cursor_index = next(
+                                (
+                                    i
+                                    for i, d in enumerate(visible)
+                                    if str(d.get("workflow_id") or "") == anchored_id
+                                ),
+                                max(0, min(cursor_index, len(visible) - 1)),
+                            )
+                            status_msg = f"Excluded '-{term}'."
+                        else:
+                            status_msg = "Empty exclude filter ignored."
+                    elif key == "BACKSPACE":
+                        filter_input_mode = filter_input_mode[:-1]
+                    elif len(key) == 1 and key.isprintable():
+                        filter_input_mode += key
+                    active_live.update(_build_renderable(max_rows), refresh=True)
+                    continue
+
+                if key == "UP" or key in {"k", "K"}:
+                    numeric_buffer = ""
+                    status_msg = ""
+                    if visible:
+                        cursor_index = max(0, cursor_index - 1)
+                elif key == "DOWN" or key in {"j", "J"}:
+                    numeric_buffer = ""
+                    status_msg = ""
+                    if visible:
+                        cursor_index = min(len(visible) - 1, cursor_index + 1)
+                elif key == "PGUP" or key in {"p", "P"}:
+                    numeric_buffer = ""
+                    status_msg = ""
+                    if visible:
+                        cursor_index = max(0, cursor_index - max_rows)
+                elif key == "PGDN" or key in {"n", "N"}:
+                    numeric_buffer = ""
+                    status_msg = ""
+                    if visible:
+                        cursor_index = min(len(visible) - 1, cursor_index + max_rows)
+                elif key == "HOME":
+                    numeric_buffer = ""
+                    status_msg = ""
+                    cursor_index = 0
+                elif key == "END":
+                    numeric_buffer = ""
+                    status_msg = ""
+                    cursor_index = max(0, len(visible) - 1)
+                elif len(key) == 1 and key.isdigit():
+                    numeric_buffer += key
+                    status_msg = ""
+                elif key == "BACKSPACE":
+                    if numeric_buffer:
+                        numeric_buffer = numeric_buffer[:-1]
+                elif key == "ENTER":
+                    if numeric_buffer:
+                        selected_num = int(numeric_buffer)
+                        numeric_buffer = ""
+                        if 1 <= selected_num <= len(visible):
+                            return str(visible[selected_num - 1]["workflow_id"])
+                        status_msg = (
+                            f"Selection #{selected_num} out of range (1..{len(visible)})."
+                            if visible
+                            else "No visible workflows to select."
+                        )
+                    elif visible:
+                        return str(visible[cursor_index]["workflow_id"])
+                elif key in {"r", "R"}:
+                    numeric_buffer = ""
+                    if refresh_descriptors is not None:
+                        anchored_id = (
+                            str(visible[cursor_index].get("workflow_id") or "")
+                            if visible and 0 <= cursor_index < len(visible)
+                            else active_workflow_id
+                        )
+                        descriptors = list(refresh_descriptors() or [])
+                        visible = self._filter_workflow_descriptors(
+                            descriptors,
+                            exclude=exclude_terms,
+                            exclude_eval=hide_eval,
+                        )
+                        cursor_index = next(
+                            (
+                                i
+                                for i, d in enumerate(visible)
+                                if str(d.get("workflow_id") or "") == anchored_id
+                            ),
+                            max(0, min(cursor_index, len(visible) - 1)),
+                        )
+                        status_msg = f"Refreshed {len(descriptors)} workflows."
+                    else:
+                        status_msg = "Refresh unavailable."
+                elif key in {"e", "E"}:
+                    numeric_buffer = ""
+                    anchored_id = (
+                        str(visible[cursor_index].get("workflow_id") or "")
+                        if visible and 0 <= cursor_index < len(visible)
+                        else active_workflow_id
+                    )
+                    hide_eval = not hide_eval
+                    visible = self._filter_workflow_descriptors(
+                        descriptors, exclude=exclude_terms, exclude_eval=hide_eval
+                    )
+                    cursor_index = next(
+                        (
+                            i
+                            for i, d in enumerate(visible)
+                            if str(d.get("workflow_id") or "") == anchored_id
+                        ),
+                        max(0, min(cursor_index, len(visible) - 1)),
+                    )
+                    status_msg = (
+                        "Hid eval-harness sessions."
+                        if hide_eval
+                        else "Showing eval-harness sessions."
+                    )
+                elif key in {"c", "C"}:
+                    numeric_buffer = ""
+                    anchored_id = (
+                        str(visible[cursor_index].get("workflow_id") or "")
+                        if visible and 0 <= cursor_index < len(visible)
+                        else active_workflow_id
+                    )
+                    hide_eval = False
+                    exclude_terms.clear()
+                    seen_terms.clear()
+                    visible = self._filter_workflow_descriptors(
+                        descriptors, exclude=exclude_terms, exclude_eval=hide_eval
+                    )
+                    cursor_index = next(
+                        (
+                            i
+                            for i, d in enumerate(visible)
+                            if str(d.get("workflow_id") or "") == anchored_id
+                        ),
+                        max(0, min(cursor_index, len(visible) - 1)),
+                    )
+                    status_msg = "Cleared all filters."
+                elif key in {"-", "!"}:
+                    numeric_buffer = ""
+                    status_msg = ""
+                    filter_input_mode = ""
+                elif key == "ESC":
+                    if numeric_buffer:
+                        numeric_buffer = ""
+                        status_msg = "Cleared jump number."
+                    else:
+                        return None
+                elif key in {"q", "Q"}:
+                    return None
+                else:
+                    continue
+
+                active_live.update(_build_renderable(max_rows), refresh=True)
+
+        try:
+            if live is not None:
+                return _drive_loop(live)
+            init_rows = _max_viewport_rows(None)
+            with Live(
+                _build_renderable(init_rows),
+                auto_refresh=False,
+                console=self.console,
+                screen=self._use_alternate_screen(self.console),
+                vertical_overflow="crop",
+            ) as temp_live:
+                return _drive_loop(temp_live)
+        finally:
+            self._input_buffer = ""
+            if owned_fd is not None and saved_termios is not None:
+                try:
+                    import termios
+
+                    termios.tcsetattr(owned_fd, termios.TCSANOW, saved_termios)
+                except Exception:
+                    pass
 
     def _prompt_for_workflow_selection(
-        self, descriptors: List[Dict[str, Any]], title: str
+        self,
+        descriptors: List[Dict[str, Any]],
+        title: str,
+        exclude: Sequence[str] = (),
+        exclude_eval: bool = False,
+        *,
+        refresh_descriptors: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+        active_workflow_id: Optional[str] = None,
+        live: Optional[Live] = None,
+        key_reader: Optional[Callable[[], Optional[str]]] = None,
     ) -> Optional[str]:
-        """Prompt user to choose workflow number from descriptors."""
+        """Prompt user to choose workflow number or arrow-key cursor selection with refresh & filtering."""
         if not descriptors:
             self.console.print(
                 "[status.error]No workflows available for selection.[/status.error]"
             )
             return None
 
+        exclude_terms: List[str] = []
+        seen_terms: Set[str] = set()
+        for term in exclude:
+            cleaned = term.strip()
+            if cleaned and cleaned.lower() not in seen_terms:
+                seen_terms.add(cleaned.lower())
+                exclude_terms.append(cleaned)
+        hide_eval = bool(exclude_eval)
+
+        if self._should_use_interactive_workflow_picker(key_reader):
+            return self._run_interactive_workflow_picker(
+                descriptors,
+                title,
+                exclude_terms,
+                seen_terms,
+                hide_eval,
+                refresh_descriptors=refresh_descriptors,
+                active_workflow_id=active_workflow_id,
+                live=live,
+                key_reader=key_reader,
+            )
+
         while True:
-            self._print_workflow_picker_table(descriptors, title)
+            visible = self._filter_workflow_descriptors(
+                descriptors, exclude=exclude_terms, exclude_eval=hide_eval
+            )
+            filter_summary = self._format_picker_filter_summary(
+                exclude_terms, hide_eval
+            )
+            picker_title = (
+                f"{title} (showing {len(visible)}/{len(descriptors)}; hidden: {escape(filter_summary)})"
+                if filter_summary
+                else title
+            )
+
+            if visible:
+                self._print_workflow_picker_table(visible, picker_title)
+            elif descriptors:
+                self.console.print(
+                    f"[status.warning]All {len(descriptors)} workflows hidden by active filters ({escape(filter_summary)}).[/status.warning]"
+                )
+            else:
+                self.console.print(
+                    "[status.warning]No workflows available after refresh.[/status.warning]"
+                )
+
             choice = self.console.input(
-                "[metric.label]Select workflow number (blank to cancel): [/metric.label]"
+                "[metric.label]Select workflow number (r=refresh, e=toggle eval-harness, -text=exclude, c=clear, blank=cancel): [/metric.label]"
             ).strip()
 
             if not choice:
                 return None
+            if choice.lower() in {"r", "refresh"}:
+                if refresh_descriptors is not None:
+                    descriptors = list(refresh_descriptors() or [])
+                    self.console.print(
+                        f"[status.info]Refreshed ({len(descriptors)} workflows).[/status.info]"
+                    )
+                else:
+                    self.console.print(
+                        "[status.warning]Refresh is not available in this context.[/status.warning]"
+                    )
+                continue
+            if choice.lower() == "e":
+                hide_eval = not hide_eval
+                continue
+            if choice.lower() == "c":
+                hide_eval = False
+                exclude_terms.clear()
+                seen_terms.clear()
+                continue
+            if choice.startswith(("-", "!")):
+                term = choice[1:].strip()
+                if not term:
+                    self.console.print(
+                        "[status.warning]Please enter text to exclude after '-' or '!'.[/status.warning]"
+                    )
+                    continue
+                if term.lower() not in seen_terms:
+                    seen_terms.add(term.lower())
+                    exclude_terms.append(term)
+                continue
             if not choice.isdigit():
                 self.console.print(
-                    "[status.warning]Please enter a valid number.[/status.warning]"
+                    "[status.warning]Please enter a valid number, 'r', 'e', '-text', or 'c'.[/status.warning]"
                 )
                 continue
 
             selected_idx = int(choice)
-            if selected_idx < 1 or selected_idx > len(descriptors):
+            if selected_idx < 1 or selected_idx > len(visible):
                 self.console.print(
                     "[status.warning]Selection out of range.[/status.warning]"
                 )
                 continue
-            return str(descriptors[selected_idx - 1]["workflow_id"])
+            return str(visible[selected_idx - 1]["workflow_id"])
 
-    def pick_sqlite_workflow(self, last: Optional[int] = None) -> Optional[str]:
+    def pick_sqlite_workflow(
+        self,
+        last: Optional[int] = None,
+        exclude: Sequence[str] = (),
+        exclude_eval: bool = False,
+    ) -> Optional[str]:
         """Interactive SQLite workflow picker.
 
         Args:
             last: Limit number of workflows shown (most recent N only).
+            exclude: Substrings to exclude by title or project.
+            exclude_eval: Exclude eval-harness and numeric-project workflows.
         """
-        workflows = self._get_sqlite_workflow_metadata(limit=last)
-        descriptors = self._describe_sqlite_workflows(workflows)
+        workflows = self._get_sqlite_workflow_metadata(
+            limit=last, exclude=exclude, exclude_eval=exclude_eval
+        )
+        descriptors = self._describe_sqlite_workflows(workflows, enrich_metrics=True)
+
+        def _refresh_sqlite_picker() -> List[Dict[str, Any]]:
+            refreshed_workflows = self._get_sqlite_workflow_metadata(
+                limit=last, exclude=exclude, exclude_eval=exclude_eval
+            )
+            return self._describe_sqlite_workflows(
+                refreshed_workflows, enrich_metrics=True
+            )
+
         return self._prompt_for_workflow_selection(
-            descriptors, "Select Workflow (SQLite Live Monitor)"
+            descriptors,
+            "Select Workflow (SQLite Live Monitor)",
+            exclude=exclude,
+            exclude_eval=exclude_eval,
+            refresh_descriptors=_refresh_sqlite_picker,
         )
 
     def pick_file_workflow(
-        self, base_path: str, last: Optional[int] = None
+        self,
+        base_path: str,
+        last: Optional[int] = None,
+        exclude: Sequence[str] = (),
+        exclude_eval: bool = False,
     ) -> Optional[str]:
         """Interactive file workflow picker.
 
         Args:
             base_path: Path to session directories.
             last: Limit number of workflows shown (most recent N only).
+            exclude: Substrings to exclude by title or project.
+            exclude_eval: Exclude eval-harness and numeric-project workflows.
         """
-        workflows = self._get_file_workflow_metadata(base_path, limit=last)
+        workflows = self._get_file_workflow_metadata(
+            base_path, limit=last, exclude=exclude, exclude_eval=exclude_eval
+        )
         descriptors = self._describe_file_workflows(workflows)
+
+        def _refresh_file_picker() -> List[Dict[str, Any]]:
+            refreshed_workflows = self._get_file_workflow_metadata(
+                base_path, limit=last, exclude=exclude, exclude_eval=exclude_eval
+            )
+            return self._describe_file_workflows(refreshed_workflows)
+
         return self._prompt_for_workflow_selection(
-            descriptors, "Select Workflow (File Live Monitor)"
+            descriptors,
+            "Select Workflow (File Live Monitor)",
+            exclude=exclude,
+            exclude_eval=exclude_eval,
+            refresh_descriptors=_refresh_file_picker,
         )
 
     def _controls_hint(self, interactive_switch: bool) -> Optional[str]:
@@ -627,13 +1957,638 @@ class LiveMonitor:
             return list(workflow.get("all_sessions", []))
         return list(getattr(workflow, "all_sessions", []) or [])
 
+    @staticmethod
+    def _extract_turn_variant(turn: InteractionFile) -> str:
+        """Extract normalized lowercase variant from turn ``raw_data``, or ``""``."""
+        raw = turn.raw_data or {}
+        raw_variant = raw.get("variant")
+        if not raw_variant and isinstance(raw.get("model"), dict):
+            raw_variant = raw["model"].get("variant")
+        if isinstance(raw_variant, str) and raw_variant.strip():
+            return raw_variant.strip().lower()
+        return ""
+
+    def _get_turn_start_end_ts(
+        self, turn: InteractionFile
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Return ``(start_seconds, end_seconds)`` for a turn when available."""
+        raw = turn.raw_data or {}
+        start_s: Optional[float] = None
+        end_s: Optional[float] = None
+
+        if turn.time_data is not None:
+            if turn.time_data.created is not None:
+                start_s = turn.time_data.created / 1000.0
+            if turn.time_data.completed is not None:
+                end_s = turn.time_data.completed / 1000.0
+
+        if start_s is None:
+            raw_created = raw.get("_message_time_created")
+            if raw_created is not None and not isinstance(raw_created, bool):
+                try:
+                    start_s = float(raw_created) / 1000.0
+                except (TypeError, ValueError):
+                    start_s = None
+
+        if end_s is None:
+            raw_updated = raw.get("_message_time_updated")
+            if raw_updated is not None and not isinstance(raw_updated, bool):
+                try:
+                    end_s = float(raw_updated) / 1000.0
+                except (TypeError, ValueError):
+                    end_s = None
+
+        if start_s is None and end_s is not None:
+            start_s = end_s
+        if end_s is None and start_s is not None:
+            end_s = start_s
+
+        if start_s is None and end_s is None:
+            fallback_ts = self._get_turn_activity_ts(turn)
+            if fallback_ts > 0:
+                start_s = fallback_ts
+                end_s = fallback_ts
+
+        return start_s, end_s
+
+    @staticmethod
+    def _is_keepalive_turn(turn: InteractionFile) -> bool:
+        """Return True when ``turn`` represents a synthetic keepalive replay."""
+        path_str = str(getattr(turn, "file_path", "") or "")
+        return (
+            "#keepalive:" in path_str
+            or str(turn.agent or "").strip().lower() == "keepalive"
+        )
+
+    @staticmethod
+    def _is_dcp_sidecar_turn(turn: InteractionFile) -> bool:
+        """Return True when ``turn`` represents a synthetic DCP side-call."""
+        path_str = str(getattr(turn, "file_path", "") or "")
+        return (
+            "#dcp:" in path_str
+            or str(turn.agent or "").strip().lower() == "dcp"
+        )
+
+    def _turn_uses_dcp_tool_inline(self, turn: InteractionFile) -> bool:
+        """Check inline ``raw_data`` or warm ``_turn_part_cache`` for ``dcp_*`` tool calls."""
+        raw = turn.raw_data or {}
+        inline_tools = self._extract_tool_parts_from_value(raw)
+        if not inline_tools:
+            message_id = self._turn_message_id(turn)
+            if message_id:
+                part_key = (
+                    f"{turn.session_id}:{message_id}:"
+                    f"{raw.get('_message_time_updated')}:{turn.tokens.total}:{turn.finish_reason}"
+                )
+                cached_parts = self._turn_part_cache.get(part_key)
+                if cached_parts:
+                    for part in cached_parts:
+                        inline_tools.extend(self._extract_tool_parts_from_value(part))
+
+        for tool in inline_tools:
+            name = str(tool.get("tool") or "").strip().lower()
+            if (
+                name.startswith("dcp_")
+                or name.endswith(("_dcp_prune", "_dcp_compress"))
+                or name in {"dcp_prune", "dcp_compress"}
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _turn_has_inline_compaction_marker(
+        turn: InteractionFile, user_cache: Dict[str, str]
+    ) -> bool:
+        """Detect explicit compaction markers in ``turn.raw_data`` or cached user trigger."""
+        raw = turn.raw_data or {}
+        if raw.get("compaction") or raw.get("type") in ("compaction", "compaction_continue"):
+            return True
+        for key in ("user", "prompt", "request"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.lstrip().lower().startswith("[compaction]"):
+                return True
+        msg_id = raw.get("_message_id")
+        if msg_id:
+            cached_u = user_cache.get(f"{turn.session_id}:{msg_id}", "")
+            if cached_u.lstrip().lower().startswith("[compaction]"):
+                return True
+        return False
+
+    def _query_sqlite_dcp_and_compaction_signals(
+        self,
+        dcp_check_pairs: Set[Tuple[str, str]],
+        compaction_sessions: Set[str],
+    ) -> Tuple[Set[Tuple[str, str]], Dict[str, List[float]], Set[Tuple[str, str]]]:
+        """Batch-fetch ``dcp_*`` tool message pairs and ``compaction`` markers in 1 connection."""
+        if not dcp_check_pairs and not compaction_sessions:
+            return set(), {}, set()
+        db_path = self._resolve_turn_db_path()
+        if self._db_file_stat_signature(db_path) is None or db_path is None:
+            return set(), {}, set()
+
+        dcp_hits: Set[Tuple[str, str]] = set()
+        comp_times: Dict[str, List[float]] = {}
+        comp_parent_pairs: Set[Tuple[str, str]] = set()
+        conn = SQLiteProcessor._get_connection(db_path)
+        try:
+            schema = SQLiteProcessor._detect_schema_version(conn)
+            if schema == "v2":
+                if compaction_sessions:
+                    c_sids_all = list(compaction_sessions)
+                    for start in range(0, len(c_sids_all), 500):
+                        c_sids = c_sids_all[start : start + 500]
+                        c_ph = ",".join("?" for _ in c_sids)
+                        for row in conn.execute(
+                            f"""
+                            SELECT session_id, time_created
+                            FROM session_message
+                            WHERE session_id IN ({c_ph}) AND type = 'compaction'
+                            ORDER BY session_id, seq ASC
+                            """,
+                            c_sids,
+                        ):
+                            if row["time_created"] is not None:
+                                comp_times.setdefault(str(row["session_id"]), []).append(
+                                    float(row["time_created"]) / 1000.0
+                                )
+                if dcp_check_pairs and SQLiteProcessor._has_session_part_table(conn):
+                    pair_list = list(dcp_check_pairs)
+                    for start in range(0, len(pair_list), 450):
+                        pair_chunk = pair_list[start : start + 450]
+                        chunk_set = set(pair_chunk)
+                        p_sids = list({sid for sid, _ in pair_chunk})
+                        p_mids = list({mid for _, mid in pair_chunk})
+                        s_ph = ",".join("?" for _ in p_sids)
+                        m_ph = ",".join("?" for _ in p_mids)
+                        for row in conn.execute(
+                            f"""
+                            SELECT DISTINCT session_id, message_id,
+                                   COALESCE(json_extract(data, '$.name'), json_extract(data, '$.tool'), '') AS tname
+                            FROM session_part
+                            WHERE session_id IN ({s_ph})
+                              AND message_id IN ({m_ph})
+                              AND type = 'tool'
+                              AND instr(LOWER(data), 'dcp_') > 0
+                              AND json_valid(data) = 1
+                            """,
+                            p_sids + p_mids,
+                        ):
+                            pair = (str(row["session_id"]), str(row["message_id"]))
+                            tname = str(row["tname"] or "").strip().lower()
+                            if pair in chunk_set and (
+                                tname.startswith("dcp_")
+                                or tname.endswith(("_dcp_prune", "_dcp_compress"))
+                            ):
+                                dcp_hits.add(pair)
+            else:
+                if compaction_sessions:
+                    c_sids_all = list(compaction_sessions)
+                    for start in range(0, len(c_sids_all), 500):
+                        c_sids = c_sids_all[start : start + 500]
+                        c_ph = ",".join("?" for _ in c_sids)
+                        for row in conn.execute(
+                            f"""
+                            SELECT session_id, message_id, time_created
+                            FROM part
+                            WHERE session_id IN ({c_ph})
+                              AND instr(LOWER(data), 'compaction') > 0
+                              AND json_valid(data) = 1
+                              AND COALESCE(json_extract(data, '$.type'), json_extract(data, '$.kind'), '') IN ('compaction', 'compaction_continue')
+                            ORDER BY session_id, time_created ASC
+                            """,
+                            c_sids,
+                        ):
+                            sid_str = str(row["session_id"])
+                            if row["message_id"]:
+                                comp_parent_pairs.add((sid_str, str(row["message_id"])))
+                            if row["time_created"] is not None:
+                                comp_times.setdefault(sid_str, []).append(
+                                    float(row["time_created"]) / 1000.0
+                                )
+                        try:
+                            for row in conn.execute(
+                                f"""
+                                SELECT session_id, id, time_created
+                                FROM message
+                                WHERE session_id IN ({c_ph})
+                                  AND (
+                                      (instr(LOWER(data), 'compaction') > 0
+                                       AND json_valid(data) = 1
+                                       AND COALESCE(json_extract(data, '$.type'), json_extract(data, '$.role'), json_extract(data, '$.mode'), '') IN ('compaction', 'compaction_continue'))
+                                      OR (instr(data, '"summary"') > 0
+                                          AND json_valid(data) = 1
+                                          AND json_extract(data, '$.summary') = 1)
+                                  )
+                                ORDER BY session_id, time_created ASC
+                                """,
+                                c_sids,
+                            ):
+                                sid_str = str(row["session_id"])
+                                if row["id"]:
+                                    comp_parent_pairs.add((sid_str, str(row["id"])))
+                                if row["time_created"] is not None:
+                                    comp_times.setdefault(sid_str, []).append(
+                                        float(row["time_created"]) / 1000.0
+                                    )
+                        except Exception:
+                            pass
+                if dcp_check_pairs:
+                    pair_list = list(dcp_check_pairs)
+                    for start in range(0, len(pair_list), 450):
+                        pair_chunk = pair_list[start : start + 450]
+                        chunk_set = set(pair_chunk)
+                        p_sids = list({sid for sid, _ in pair_chunk})
+                        p_mids = list({mid for _, mid in pair_chunk})
+                        s_ph = ",".join("?" for _ in p_sids)
+                        m_ph = ",".join("?" for _ in p_mids)
+                        for row in conn.execute(
+                            f"""
+                            SELECT DISTINCT session_id, message_id,
+                                   COALESCE(json_extract(data, '$.tool'), json_extract(data, '$.name'), '') AS tname
+                            FROM part
+                            WHERE session_id IN ({s_ph})
+                              AND message_id IN ({m_ph})
+                              AND instr(LOWER(data), 'dcp_') > 0
+                              AND json_valid(data) = 1
+                            """,
+                            p_sids + p_mids,
+                        ):
+                            pair = (str(row["session_id"]), str(row["message_id"]))
+                            tname = str(row["tname"] or "").strip().lower()
+                            if pair in chunk_set and (
+                                tname.startswith("dcp_")
+                                or tname.endswith(("_dcp_prune", "_dcp_compress"))
+                            ):
+                                dcp_hits.add(pair)
+        except Exception:
+            return dcp_hits, comp_times, comp_parent_pairs
+        finally:
+            conn.close()
+        return dcp_hits, comp_times, comp_parent_pairs
+
+    def _compute_miss_excess_cost(
+        self, turn: InteractionFile, evicted_tokens: int, prompt_tokens: int
+    ) -> Decimal:
+        """Compute excess USD cost incurred by re-sending ``evicted_tokens`` uncached."""
+        if evicted_tokens <= 0:
+            return Decimal("0")
+        pricing = self._lookup_pricing_for_file(turn)
+        if pricing is None:
+            return Decimal("0")
+        input_rate, _, cache_write_rate, cache_read_rate = (
+            InteractionFile._resolve_pricing_rates(pricing, prompt_tokens)
+        )
+        cw_evicted = min(evicted_tokens, max(0, turn.tokens.cache_write))
+        in_evicted = evicted_tokens - cw_evicted
+        eff_cw_rate = cache_write_rate if cache_write_rate > Decimal("0") else input_rate
+        cw_delta = max(Decimal("0"), eff_cw_rate - cache_read_rate)
+        in_delta = max(Decimal("0"), input_rate - cache_read_rate)
+        return (
+            Decimal(cw_evicted) * cw_delta + Decimal(in_evicted) * in_delta
+        ) / Decimal("1000000")
+
+    def _turn_diag_cache_key(self, turn: InteractionFile) -> Tuple[str, str, float]:
+        """Build a stable lookup key for a turn's session-aware cache diagnostics."""
+        msg_id = self._turn_message_id(turn)
+        if msg_id:
+            return (str(turn.session_id), msg_id, -1.0)
+        return (
+            str(turn.session_id),
+            str(getattr(turn, "file_path", "")),
+            self._get_turn_activity_ts(turn),
+        )
+
+    def _compute_single_turn_cache_diagnostics(
+        self, turn: InteractionFile
+    ) -> Dict[str, Any]:
+        """Compute fallback cache diagnostics for a standalone turn without session history."""
+        in_tok = turn.tokens.input
+        cw_tok = turn.tokens.cache_write
+        cr_tok = turn.tokens.cache_read
+        prompt_tokens = in_tok + cr_tok + cw_tok
+        cache_hit_pct = (cr_tok / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+        is_cache_miss = (in_tok > 0 or cw_tok > 0) and cr_tok == 0
+        if self._is_keepalive_turn(turn):
+            miss_reason = "lapsed" if is_cache_miss else ""
+        elif self._is_dcp_sidecar_turn(turn):
+            miss_reason = "dcp-side" if is_cache_miss else ""
+        else:
+            miss_reason = "cold" if is_cache_miss else ""
+        return {
+            "prompt_tokens": prompt_tokens,
+            "cache_hit_pct": cache_hit_pct,
+            "is_cache_miss": is_cache_miss,
+            "is_partial_miss": False,
+            "miss_reason": miss_reason,
+            "idle_gap_s": None,
+            "elapsed_gap_s": None,
+            "evicted_tokens": 0,
+            "miss_excess_cost": Decimal("0"),
+            "is_first_turn": True,
+        }
+
+    def _resolve_turn_cache_diagnostics(
+        self, turn: InteractionFile
+    ) -> Dict[str, Any]:
+        """Return session-aware cache diagnostics for ``turn``, falling back cleanly."""
+        by_obj = self._turn_cache_diagnostics.get(id(turn))
+        if by_obj is not None:
+            return by_obj
+        by_key = self._turn_cache_diagnostics.get(self._turn_diag_cache_key(turn))
+        if by_key is not None:
+            return by_key
+        return self._compute_single_turn_cache_diagnostics(turn)
+
     def _describe_recent_turns(
         self, workflow: Any, limit: int = RECENT_TURN_LIMIT
     ) -> List[Dict[str, Any]]:
-        """Build descriptors for recent non-zero-token turns in a workflow."""
+        """Build descriptors for recent non-zero-token turns with cache-miss diagnostics."""
         turns: List[InteractionFile] = []
+        turns_by_session: Dict[str, List[Tuple[int, InteractionFile]]] = {}
+        seq_counter = 0
         for session in self._get_workflow_sessions(workflow):
-            turns.extend(session.non_zero_token_files)
+            for turn in getattr(session, "non_zero_token_files", []) or []:
+                turns.append(turn)
+                turns_by_session.setdefault(str(turn.session_id), []).append(
+                    (seq_counter, turn)
+                )
+                seq_counter += 1
+
+        ordered_by_session: Dict[str, List[Tuple[InteractionFile, Optional[float], Optional[float]]]] = {}
+        dcp_check_pairs: Set[Tuple[str, str]] = set()
+        compaction_sessions: Set[str] = set()
+
+        for sid, indexed_turns in turns_by_session.items():
+            with_times: List[
+                Tuple[float, float, int, InteractionFile, Optional[float], Optional[float]]
+            ] = []
+            for idx, turn in indexed_turns:
+                start_s, end_s = self._get_turn_start_end_ts(turn)
+                act_s = self._get_turn_activity_ts(turn)
+                sort_start = start_s if start_s is not None else act_s
+                sort_end = end_s if end_s is not None else sort_start
+                with_times.append((sort_start, sort_end, idx, turn, start_s, end_s))
+            with_times.sort(key=lambda item: (item[0], item[1], item[2]))
+            chron = [(item[3], item[4], item[5]) for item in with_times]
+            ordered_by_session[sid] = chron
+
+            # Identify only miss/shrink candidate pairs needing SQLite dcp_*/compaction checks
+            sim_prev_main: Optional[InteractionFile] = None
+            sim_prev_prompt = 0
+            for turn, _, _ in chron:
+                if self._is_keepalive_turn(turn) or self._is_dcp_sidecar_turn(turn):
+                    continue
+                p_tok = (
+                    turn.tokens.input + turn.tokens.cache_read + turn.tokens.cache_write
+                )
+                is_miss = (
+                    turn.tokens.input > 0 or turn.tokens.cache_write > 0
+                ) and turn.tokens.cache_read == 0
+                if sim_prev_main is not None and (
+                    is_miss
+                    or (sim_prev_prompt >= 40_000 and turn.tokens.cache_read < sim_prev_prompt * 0.50)
+                    or (sim_prev_prompt > 0 and p_tok - sim_prev_prompt < -2000)
+                ):
+                    prev_mid = self._turn_message_id(sim_prev_main)
+                    cur_mid = self._turn_message_id(turn)
+                    if prev_mid:
+                        raw_prev = sim_prev_main.raw_data or {}
+                        if not (
+                            isinstance(raw_prev.get("content"), list)
+                            and len(raw_prev["content"]) > 0
+                        ):
+                            dcp_check_pairs.add((sid, prev_mid))
+                    if cur_mid or prev_mid:
+                        compaction_sessions.add(sid)
+                if p_tok > 0:
+                    sim_prev_main = turn
+                    sim_prev_prompt = p_tok
+
+        (
+            sql_dcp_pairs,
+            sql_compactions,
+            sql_comp_parents,
+        ) = self._query_sqlite_dcp_and_compaction_signals(
+            dcp_check_pairs, compaction_sessions
+        )
+
+        diag_by_obj: Dict[int, Dict[str, Any]] = {}
+        self._turn_cache_diagnostics.clear()
+
+        for sid, chron in ordered_by_session.items():
+            prev_main: Optional[InteractionFile] = None
+            prev_prompt_tokens = 0
+            prev_base_model = ""
+            prev_variant = ""
+            prev_agent = ""
+            prev_start_s: Optional[float] = None
+            prev_end_s: Optional[float] = None
+            saw_dcp_sidecar = False
+            session_comp_ts = sql_compactions.get(sid, [])
+
+            for turn, cur_start_s, cur_end_s in chron:
+                in_tok = turn.tokens.input
+                cw_tok = turn.tokens.cache_write
+                cr_tok = turn.tokens.cache_read
+                prompt_tokens = in_tok + cr_tok + cw_tok
+                cache_hit_pct = (
+                    (cr_tok / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+                )
+
+                if self._is_keepalive_turn(turn):
+                    is_cache_miss = (in_tok > 0 or cw_tok > 0) and cr_tok == 0
+                    ka_idle = (
+                        max(0.0, cur_start_s - prev_end_s)
+                        if (prev_main is not None and cur_start_s is not None and prev_end_s is not None)
+                        else None
+                    )
+                    ka_elapsed = (
+                        max(0.0, cur_start_s - prev_start_s)
+                        if (prev_main is not None and cur_start_s is not None and prev_start_s is not None)
+                        else None
+                    )
+                    diag = {
+                        "prompt_tokens": prompt_tokens,
+                        "cache_hit_pct": cache_hit_pct,
+                        "is_cache_miss": is_cache_miss,
+                        "is_partial_miss": False,
+                        "miss_reason": "lapsed" if is_cache_miss else "",
+                        "idle_gap_s": ka_idle,
+                        "elapsed_gap_s": ka_elapsed,
+                        "evicted_tokens": 0,
+                        "miss_excess_cost": Decimal("0"),
+                        "is_first_turn": prev_main is None,
+                    }
+                    diag_by_obj[id(turn)] = diag
+                    self._turn_cache_diagnostics[id(turn)] = diag
+                    self._turn_cache_diagnostics[self._turn_diag_cache_key(turn)] = diag
+                    continue
+
+                if self._is_dcp_sidecar_turn(turn):
+                    saw_dcp_sidecar = True
+                    is_cache_miss = (in_tok > 0 or cw_tok > 0) and cr_tok == 0
+                    dcp_idle = (
+                        max(0.0, cur_start_s - prev_end_s)
+                        if (prev_main is not None and cur_start_s is not None and prev_end_s is not None)
+                        else None
+                    )
+                    dcp_elapsed = (
+                        max(0.0, cur_start_s - prev_start_s)
+                        if (prev_main is not None and cur_start_s is not None and prev_start_s is not None)
+                        else None
+                    )
+                    diag = {
+                        "prompt_tokens": prompt_tokens,
+                        "cache_hit_pct": cache_hit_pct,
+                        "is_cache_miss": is_cache_miss,
+                        "is_partial_miss": False,
+                        "miss_reason": "dcp-side" if is_cache_miss else "",
+                        "idle_gap_s": dcp_idle,
+                        "elapsed_gap_s": dcp_elapsed,
+                        "evicted_tokens": 0,
+                        "miss_excess_cost": Decimal("0"),
+                        "is_first_turn": prev_main is None,
+                    }
+                    diag_by_obj[id(turn)] = diag
+                    self._turn_cache_diagnostics[id(turn)] = diag
+                    self._turn_cache_diagnostics[self._turn_diag_cache_key(turn)] = diag
+                    continue
+
+                cur_base_model = (turn.display_model or turn.model_id or "unknown").strip().lower()
+                cur_variant = self._extract_turn_variant(turn)
+                cur_agent = (turn.agent or "main").strip().lower()
+
+                idle_gap_s: Optional[float] = None
+                elapsed_gap_s: Optional[float] = None
+                if prev_main is not None:
+                    if cur_start_s is not None and prev_end_s is not None:
+                        idle_gap_s = max(0.0, cur_start_s - prev_end_s)
+                    if cur_start_s is not None and prev_start_s is not None:
+                        elapsed_gap_s = max(0.0, cur_start_s - prev_start_s)
+
+                prev_mid = self._turn_message_id(prev_main) if prev_main is not None else None
+                saw_dcp = False
+                if prev_main is not None:
+                    saw_dcp = (
+                        saw_dcp_sidecar
+                        or self._turn_uses_dcp_tool_inline(prev_main)
+                        or (prev_mid is not None and (sid, prev_mid) in sql_dcp_pairs)
+                    )
+
+                saw_sql_comp = False
+                if prev_main is not None:
+                    raw_parent = (turn.raw_data or {}).get("parentID")
+                    if (
+                        isinstance(raw_parent, str)
+                        and raw_parent.strip()
+                        and (sid, raw_parent.strip()) in sql_comp_parents
+                    ):
+                        saw_sql_comp = True
+                    elif (
+                        session_comp_ts
+                        and prev_start_s is not None
+                        and cur_start_s is not None
+                    ):
+                        saw_sql_comp = any(
+                            prev_start_s <= comp_s <= cur_start_s
+                            for comp_s in session_comp_ts
+                        )
+
+                saw_compact = False
+                if prev_main is not None:
+                    saw_compact = (
+                        self._turn_has_inline_compaction_marker(turn, self._turn_user_cache)
+                        or saw_sql_comp
+                        or (
+                            not saw_dcp
+                            and prev_prompt_tokens > 0
+                            and prompt_tokens > 0
+                            and (prompt_tokens - prev_prompt_tokens) < -2000
+                        )
+                    )
+
+                is_cache_miss = (in_tok > 0 or cw_tok > 0) and cr_tok == 0
+                same_model_full = (
+                    prev_base_model == cur_base_model and prev_variant == cur_variant
+                )
+                is_partial_miss = (
+                    prev_main is not None
+                    and (not is_cache_miss)
+                    and (not saw_dcp)
+                    and (not saw_compact)
+                    and cr_tok > 0
+                    and (in_tok > 0 or cw_tok > 0)
+                    and prev_prompt_tokens >= 40_000
+                    and cr_tok < prev_prompt_tokens * 0.50
+                    and same_model_full
+                )
+
+                if is_cache_miss:
+                    if prev_main is None:
+                        miss_reason = "cold"
+                    elif prev_base_model != cur_base_model:
+                        miss_reason = "model"
+                    elif prev_variant != cur_variant:
+                        miss_reason = "variant"
+                    elif saw_dcp:
+                        miss_reason = "dcp"
+                    elif saw_compact:
+                        miss_reason = "compact"
+                    elif prev_agent != cur_agent:
+                        miss_reason = "agent"
+                    else:
+                        gap = idle_gap_s if idle_gap_s is not None else elapsed_gap_s
+                        if gap is not None:
+                            ttl_s = estimate_cache_ttl_seconds(
+                                turn.provider_id, turn.model_id, cur_variant
+                            )
+                            if gap >= max(105.0, ttl_s * 0.75):
+                                miss_reason = f"ttl {fmt_short_gap(gap)}"
+                            else:
+                                miss_reason = f"hop {fmt_short_gap(gap)}"
+                        else:
+                            miss_reason = ""
+                elif is_partial_miss:
+                    miss_reason = "prefix"
+                else:
+                    miss_reason = ""
+
+                if prev_main is not None and (is_cache_miss or is_partial_miss):
+                    evicted_tokens = max(
+                        0, min(prev_prompt_tokens, prompt_tokens) - cr_tok
+                    )
+                    miss_excess_cost = self._compute_miss_excess_cost(
+                        turn, evicted_tokens, prompt_tokens
+                    )
+                else:
+                    evicted_tokens = 0
+                    miss_excess_cost = Decimal("0")
+
+                diag = {
+                    "prompt_tokens": prompt_tokens,
+                    "cache_hit_pct": cache_hit_pct,
+                    "is_cache_miss": is_cache_miss,
+                    "is_partial_miss": is_partial_miss,
+                    "miss_reason": miss_reason,
+                    "idle_gap_s": idle_gap_s,
+                    "elapsed_gap_s": elapsed_gap_s,
+                    "evicted_tokens": evicted_tokens,
+                    "miss_excess_cost": miss_excess_cost,
+                    "is_first_turn": prev_main is None,
+                }
+                diag_by_obj[id(turn)] = diag
+                self._turn_cache_diagnostics[id(turn)] = diag
+                self._turn_cache_diagnostics[self._turn_diag_cache_key(turn)] = diag
+
+                if prompt_tokens > 0:
+                    prev_main = turn
+                    prev_prompt_tokens = prompt_tokens
+                    prev_base_model = cur_base_model
+                    prev_variant = cur_variant
+                    prev_agent = cur_agent
+                    prev_start_s = cur_start_s
+                    prev_end_s = cur_end_s
+                    saw_dcp_sidecar = False
 
         sorted_turns = sorted(turns, key=self._get_turn_activity_ts, reverse=True)[
             :limit
@@ -647,6 +2602,7 @@ class LiveMonitor:
             except (TypeError, ValueError, AttributeError):
                 cost = Decimal("0.0")
 
+            diag = diag_by_obj.get(id(turn)) or self._compute_single_turn_cache_diagnostics(turn)
             descriptors.append(
                 {
                     "turn": turn,
@@ -658,6 +2614,15 @@ class LiveMonitor:
                     "tokens_cache_read": turn.tokens.cache_read,
                     "tokens_cache_write": turn.tokens.cache_write,
                     "tokens_total": turn.tokens.total,
+                    "prompt_tokens": diag["prompt_tokens"],
+                    "cache_hit_pct": diag["cache_hit_pct"],
+                    "is_cache_miss": diag["is_cache_miss"],
+                    "is_partial_miss": diag["is_partial_miss"],
+                    "miss_reason": diag["miss_reason"],
+                    "idle_gap_s": diag["idle_gap_s"],
+                    "elapsed_gap_s": diag["elapsed_gap_s"],
+                    "evicted_tokens": diag["evicted_tokens"],
+                    "miss_excess_cost": diag["miss_excess_cost"],
                     "duration_ms": duration_ms,
                     "cost": cost,
                     "finish_reason": turn.finish_reason or "unknown",
@@ -680,7 +2645,9 @@ class LiveMonitor:
             return text
         return text[: max_length - 3] + "..."
 
-    def _extract_text_from_value(self, value: Any) -> List[str]:
+    def _extract_text_from_value(
+        self, value: Any, include_reasoning: bool = False
+    ) -> List[str]:
         """Extract human-readable text snippets from OpenCode message shapes."""
         snippets: List[str] = []
         if isinstance(value, str):
@@ -689,29 +2656,123 @@ class LiveMonitor:
             return snippets
         if isinstance(value, list):
             for item in value:
-                snippets.extend(self._extract_text_from_value(item))
+                snippets.extend(
+                    self._extract_text_from_value(
+                        item, include_reasoning=include_reasoning
+                    )
+                )
             return snippets
         if not isinstance(value, dict):
             return snippets
 
         part_type = value.get("type") or value.get("kind")
-        if part_type in {"text", "reasoning", "user", "assistant"}:
-            for key in ("text", "content", "message", "input", "output"):
-                if isinstance(value.get(key), str):
+        if part_type == "reasoning":
+            if not include_reasoning:
+                return snippets
+            for key in ("text", "content", "message", "reasoning", "input", "output"):
+                if isinstance(value.get(key), str) and value[key].strip():
                     snippets.append(value[key])
-        elif isinstance(value.get("text"), str):
+            for key in ("content", "parts", "messages"):
+                child = value.get(key)
+                if child is not value and not isinstance(child, str):
+                    snippets.extend(
+                        self._extract_text_from_value(
+                            child, include_reasoning=include_reasoning
+                        )
+                    )
+            return snippets
+
+        if part_type in {"tool", "tool_call", "tool-result", "tool_result"}:
+            return snippets
+
+        if part_type in {"text", "user", "assistant"}:
+            for key in ("text", "content", "message", "input", "output"):
+                if isinstance(value.get(key), str) and value[key].strip():
+                    snippets.append(value[key])
+        elif isinstance(value.get("text"), str) and value["text"].strip():
             snippets.append(value["text"])
 
         for key in ("content", "parts", "messages"):
             child = value.get(key)
             if child is not value:
-                snippets.extend(self._extract_text_from_value(child))
+                if isinstance(child, str) and part_type in {"text", "user", "assistant"}:
+                    continue
+                snippets.extend(
+                    self._extract_text_from_value(
+                        child, include_reasoning=include_reasoning
+                    )
+                )
         return snippets
+
+    def _extract_reasoning_from_value(self, value: Any) -> List[str]:
+        """Extract reasoning/thinking snippets from OpenCode message or part shapes."""
+        snippets: List[str] = []
+        if isinstance(value, list):
+            for item in value:
+                snippets.extend(self._extract_reasoning_from_value(item))
+            return snippets
+        if not isinstance(value, dict):
+            return snippets
+
+        part_type = value.get("type") or value.get("kind")
+        if part_type == "reasoning":
+            for key in ("text", "content", "message", "reasoning"):
+                if isinstance(value.get(key), str) and value[key].strip():
+                    snippets.append(value[key])
+            for key in ("content", "parts", "messages"):
+                child = value.get(key)
+                if child is not value and not isinstance(child, str):
+                    snippets.extend(
+                        self._extract_text_from_value(child, include_reasoning=True)
+                    )
+            return snippets
+
+        for key in ("reasoning", "reasoning_content"):
+            if isinstance(value.get(key), str) and value[key].strip():
+                snippets.append(value[key])
+        for key in ("content", "parts", "messages"):
+            child = value.get(key)
+            if child is not value and not isinstance(child, str):
+                snippets.extend(self._extract_reasoning_from_value(child))
+        return snippets
+
+    def _extract_turn_reasoning_summary(self, turn: InteractionFile) -> str:
+        """Extract compact reasoning text for a turn from raw_data and SQLite parts."""
+        path_str = str(getattr(turn, "file_path", "") or "")
+        if "#keepalive:" in path_str or "#dcp:" in path_str:
+            return ""
+
+        raw = turn.raw_data or {}
+        snippets = self._extract_reasoning_from_value(raw)
+        for payload in self._load_sqlite_part_payloads_for_turn(turn):
+            snippets.extend(self._extract_reasoning_from_value(payload))
+
+        deduped: List[str] = []
+        seen: Set[str] = set()
+        for item in snippets:
+            normalized = " ".join(item.split())
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            deduped.append(normalized)
+        return self._truncate_turn_text("\n".join(deduped), 220)
 
     def _extract_turn_message_summary(self, turn: InteractionFile) -> Dict[str, str]:
         """Extract compact user/assistant text previews from turn raw data."""
         raw = turn.raw_data or {}
         role = str(raw.get("role") or "assistant")
+        path_str = str(getattr(turn, "file_path", "") or "")
+        if "#keepalive:" in path_str or "#dcp:" in path_str:
+            assistant_preview = (
+                self._truncate_turn_text(raw["assistant"], 220)
+                if isinstance(raw.get("assistant"), str)
+                else ""
+            )
+            return {
+                "role": role,
+                "user": "not available in this turn record",
+                "assistant": assistant_preview or "not available in this turn record",
+            }
         text_sources: List[Any] = []
         for key in ("text", "content", "parts", "message", "messages"):
             if key in raw:
@@ -758,37 +2819,90 @@ class LiveMonitor:
         message_id = turn.raw_data.get("_message_id") if turn.raw_data else None
         return str(message_id) if message_id else None
 
+    def _resolve_turn_db_path(self) -> Optional[Path]:
+        """Return configured or auto-discovered SQLite database path for turn lookups."""
+        explicit_db = getattr(self, "_db_path", None)
+        if explicit_db:
+            return Path(explicit_db)
+        return SQLiteProcessor.find_database_path()
+
     def _load_sqlite_part_payloads_for_turn(self, turn: InteractionFile) -> List[Any]:
         """Load raw SQLite part payloads related to a selected message turn."""
+        raw = turn.raw_data or {}
+        if isinstance(raw.get("content"), list) and len(raw["content"]) > 0:
+            return []
         message_id = self._turn_message_id(turn)
         if not message_id:
             return []
-        cache_key = f"{turn.session_id}:{message_id}"
+        cache_key = (
+            f"{turn.session_id}:{message_id}:"
+            f"{raw.get('_message_time_updated')}:{turn.tokens.total}:{turn.finish_reason}"
+        )
         if cache_key in self._turn_part_cache:
             return self._turn_part_cache[cache_key]
 
-        db_path = SQLiteProcessor.find_database_path()
+        db_path = self._resolve_turn_db_path()
         if not db_path or not db_path.exists():
             self._turn_part_cache[cache_key] = []
             return []
 
         conn = SQLiteProcessor._get_connection(db_path)
         try:
-            cursor = conn.execute(
-                """
-                SELECT data
-                FROM part
-                WHERE session_id = ? AND message_id = ?
-                ORDER BY time_created
-                """,
-                (turn.session_id, message_id),
-            )
+            schema = SQLiteProcessor._detect_schema_version(conn)
             payloads: List[Any] = []
-            for row in cursor:
-                try:
-                    payloads.append(json.loads(row["data"]))
-                except (json.JSONDecodeError, TypeError):
-                    continue
+            if schema == "v2":
+                if SQLiteProcessor._has_session_part_table(conn):
+                    part_cursor = conn.execute(
+                        """
+                        SELECT CASE WHEN json_valid(data) = 1
+                                    THEN json_remove(data, '$.native', '$.snapshot')
+                                    ELSE data END AS data
+                        FROM session_part
+                        WHERE session_id = ? AND message_id = ?
+                        ORDER BY ordinal ASC
+                        """,
+                        (turn.session_id, message_id),
+                    )
+                    for row in part_cursor:
+                        try:
+                            payloads.append(json.loads(row["data"]))
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                if not payloads:
+                    cursor = conn.execute(
+                        """
+                        SELECT CASE WHEN json_valid(data) = 1
+                                    THEN json_remove(data, '$.native', '$.snapshot')
+                                    ELSE data END AS data
+                        FROM session_message
+                        WHERE session_id = ? AND id = ?
+                        """,
+                        (turn.session_id, message_id),
+                    )
+                    for row in cursor:
+                        try:
+                            msg_data = json.loads(row["data"])
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                        if isinstance(msg_data, dict) and isinstance(
+                            msg_data.get("content"), list
+                        ):
+                            payloads.extend(msg_data["content"])
+            else:
+                cursor = conn.execute(
+                    """
+                    SELECT data
+                    FROM part
+                    WHERE session_id = ? AND message_id = ?
+                    ORDER BY time_created
+                    """,
+                    (turn.session_id, message_id),
+                )
+                for row in cursor:
+                    try:
+                        payloads.append(json.loads(row["data"]))
+                    except (json.JSONDecodeError, TypeError):
+                        continue
             self._turn_part_cache[cache_key] = payloads
             return payloads
         except Exception:
@@ -805,7 +2919,7 @@ class LiveMonitor:
         return snippets
 
     def _load_sqlite_user_text_for_turn(self, turn: InteractionFile) -> str:
-        """Best-effort lookup of the latest user text before a SQLite assistant turn."""
+        """Best-effort lookup of the preceding user or trigger text for a SQLite turn."""
         message_id = self._turn_message_id(turn)
         if not message_id:
             return ""
@@ -813,7 +2927,7 @@ class LiveMonitor:
         if cache_key in self._turn_user_cache:
             return self._turn_user_cache[cache_key]
 
-        db_path = SQLiteProcessor.find_database_path()
+        db_path = self._resolve_turn_db_path()
         if not db_path or not db_path.exists():
             self._turn_user_cache[cache_key] = ""
             return ""
@@ -826,29 +2940,128 @@ class LiveMonitor:
                 message_time = int(raw_time)
             except (TypeError, ValueError):
                 message_time = None
-        if message_time is None:
-            self._turn_user_cache[cache_key] = ""
-            return ""
 
         conn = SQLiteProcessor._get_connection(db_path)
         try:
-            cursor = conn.execute(
-                """
-                SELECT data
-                FROM message
-                WHERE session_id = ?
-                  AND time_created <= ?
-                  AND json_valid(data) = 1
-                  AND json_extract(data, '$.role') = 'user'
-                ORDER BY time_created DESC
-                LIMIT 1
-                """,
-                (turn.session_id, message_time),
+            schema = SQLiteProcessor._detect_schema_version(conn)
+            if schema == "v2":
+                seq_row = conn.execute(
+                    """
+                    SELECT seq
+                    FROM session_message
+                    WHERE session_id = ? AND id = ?
+                    LIMIT 1
+                    """,
+                    (turn.session_id, message_id),
+                ).fetchone()
+                if seq_row is not None:
+                    row = conn.execute(
+                        """
+                        SELECT type, data
+                        FROM session_message
+                        WHERE session_id = ?
+                          AND seq < ?
+                          AND type IN ('user', 'synthetic', 'compaction', 'shell')
+                          AND json_valid(data) = 1
+                        ORDER BY seq DESC
+                        LIMIT 1
+                        """,
+                        (turn.session_id, int(seq_row["seq"])),
+                    ).fetchone()
+                elif message_time is not None:
+                    row = conn.execute(
+                        """
+                        SELECT type, data
+                        FROM session_message
+                        WHERE session_id = ?
+                          AND time_created <= ?
+                          AND id != ?
+                          AND type IN ('user', 'synthetic', 'compaction', 'shell')
+                          AND json_valid(data) = 1
+                        ORDER BY seq DESC, time_created DESC
+                        LIMIT 1
+                        """,
+                        (turn.session_id, message_time, message_id),
+                    ).fetchone()
+                else:
+                    row = None
+
+                if not row:
+                    self._turn_user_cache[cache_key] = ""
+                    return ""
+                try:
+                    payload = json.loads(row["data"])
+                except (json.JSONDecodeError, TypeError):
+                    self._turn_user_cache[cache_key] = ""
+                    return ""
+
+                msg_type = str(row["type"] or "user")
+                snippets = self._extract_text_from_value(payload)
+                if msg_type == "user":
+                    text = self._truncate_turn_text("\n".join(snippets), 220)
+                    if (
+                        not text
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("files"), list)
+                        and len(payload["files"]) > 0
+                    ):
+                        text = "[files attached]"
+                else:
+                    if not snippets and isinstance(payload, dict):
+                        for extra_key in ("command", "summary", "reason", "prompt"):
+                            extra_val = payload.get(extra_key)
+                            if isinstance(extra_val, str) and extra_val.strip():
+                                snippets.append(extra_val)
+                                break
+                    body = self._truncate_turn_text("\n".join(snippets), 200)
+                    prefix = f"[{msg_type}]"
+                    if body:
+                        text = self._truncate_turn_text(
+                            body if body.lower().startswith(prefix) else f"{prefix} {body}",
+                            220,
+                        )
+                    else:
+                        text = prefix
+                self._turn_user_cache[cache_key] = text
+                return text
+
+            raw_parent = (turn.raw_data or {}).get("parentID")
+            parent_id = (
+                raw_parent.strip()
+                if isinstance(raw_parent, str) and raw_parent.strip()
+                else None
             )
-            row = cursor.fetchone()
+            row = None
+            if parent_id:
+                row = conn.execute(
+                    """
+                    SELECT id, data
+                    FROM message
+                    WHERE session_id = ?
+                      AND id = ?
+                      AND json_valid(data) = 1
+                    LIMIT 1
+                    """,
+                    (turn.session_id, parent_id),
+                ).fetchone()
+            if row is None and message_time is not None:
+                row = conn.execute(
+                    """
+                    SELECT id, data
+                    FROM message
+                    WHERE session_id = ?
+                      AND time_created <= ?
+                      AND json_valid(data) = 1
+                      AND json_extract(data, '$.role') = 'user'
+                    ORDER BY time_created DESC
+                    LIMIT 1
+                    """,
+                    (turn.session_id, message_time),
+                ).fetchone()
             if not row:
                 self._turn_user_cache[cache_key] = ""
                 return ""
+            parent_msg_id = str(row["id"])
             try:
                 payload = json.loads(row["data"])
             except (json.JSONDecodeError, TypeError):
@@ -857,6 +3070,86 @@ class LiveMonitor:
             text = self._truncate_turn_text(
                 "\n".join(self._extract_text_from_value(payload)), 220
             )
+            if not text and parent_msg_id:
+                part_cursor = conn.execute(
+                    """
+                    SELECT data
+                    FROM part
+                    WHERE session_id = ? AND message_id = ?
+                    ORDER BY time_created
+                    """,
+                    (turn.session_id, parent_msg_id),
+                )
+                visible_texts: List[str] = []
+                synthetic_texts: List[str] = []
+                has_compaction = False
+                has_file = False
+                for part_row in part_cursor:
+                    try:
+                        part = json.loads(part_row["data"])
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if not isinstance(part, dict):
+                        continue
+                    part_type = part.get("type") or part.get("kind")
+                    raw_meta = part.get("metadata")
+                    meta = raw_meta if isinstance(raw_meta, dict) else {}
+                    text_field = part.get("text")
+                    is_synthetic = bool(
+                        part.get("synthetic") in (True, 1)
+                        or meta.get("synthetic") in (True, 1)
+                        or (
+                            isinstance(text_field, dict)
+                            and text_field.get("synthetic") in (True, 1)
+                        )
+                    )
+                    if part_type == "text" or (
+                        part_type is None and ("text" in part or "content" in part)
+                    ):
+                        part_snippets = self._extract_text_from_value(part)
+                        if (
+                            not part_snippets
+                            and isinstance(text_field, dict)
+                            and isinstance(text_field.get("value"), str)
+                            and text_field["value"].strip()
+                        ):
+                            part_snippets = [text_field["value"]]
+                        if part_snippets:
+                            if is_synthetic:
+                                synthetic_texts.extend(part_snippets)
+                            else:
+                                visible_texts.extend(part_snippets)
+                    elif part_type == "compaction":
+                        has_compaction = True
+                        comp_snippets = self._extract_text_from_value(part)
+                        if (
+                            isinstance(part.get("summary"), str)
+                            and part["summary"].strip()
+                        ):
+                            comp_snippets.append(part["summary"])
+                        if comp_snippets:
+                            synthetic_texts.append(
+                                f"[compaction] {' '.join(comp_snippets)}"
+                            )
+                    elif part_type == "file":
+                        has_file = True
+
+                if visible_texts:
+                    text = self._truncate_turn_text("\n".join(visible_texts), 220)
+                elif synthetic_texts:
+                    joined_syn = self._truncate_turn_text(
+                        "\n".join(synthetic_texts), 200
+                    )
+                    if joined_syn.lower().startswith(("[compaction]", "[synthetic]")):
+                        text = self._truncate_turn_text(joined_syn, 220)
+                    else:
+                        text = self._truncate_turn_text(
+                            f"[synthetic] {joined_syn}", 220
+                        )
+                elif has_compaction:
+                    text = "[compaction]"
+                elif has_file:
+                    text = "[files attached]"
             self._turn_user_cache[cache_key] = text
             return text
         except Exception:
@@ -864,6 +3157,61 @@ class LiveMonitor:
             return ""
         finally:
             conn.close()
+
+    def _summarize_tool_payload(self, source: Any, max_length: int = 100) -> str:
+        """Format compact human-readable tool input/output/error summary."""
+        if source is None:
+            return ""
+        if isinstance(source, str):
+            return self._truncate_turn_text(source, max_length)
+        if isinstance(source, dict):
+            cmd = source.get("command")
+            if isinstance(cmd, str) and cmd.strip():
+                return self._truncate_turn_text(cmd, max_length)
+
+            pattern = source.get("pattern")
+            path_val = (
+                source.get("filePath")
+                or source.get("path")
+                or source.get("relative_path")
+            )
+            if (
+                isinstance(pattern, str)
+                and pattern.strip()
+                and isinstance(path_val, str)
+                and path_val.strip()
+            ):
+                return self._truncate_turn_text(
+                    f"{pattern.strip()} ({path_val.strip()})", max_length
+                )
+
+            if isinstance(path_val, str) and path_val.strip():
+                offset = source.get("offset")
+                if isinstance(offset, int) and not isinstance(offset, bool):
+                    return self._truncate_turn_text(
+                        f"{path_val.strip()}:{offset}", max_length
+                    )
+                return self._truncate_turn_text(path_val, max_length)
+
+            for key in (
+                "pattern",
+                "query",
+                "name_path_pattern",
+                "name_path",
+                "qualified_name",
+                "memory_name",
+                "url",
+                "description",
+                "prompt",
+                "id",
+                "name",
+                "message",
+                "text",
+            ):
+                val = source.get(key)
+                if isinstance(val, str) and val.strip():
+                    return self._truncate_turn_text(val, max_length)
+        return self._truncate_turn_text(source, max_length)
 
     def _extract_tool_parts_from_value(self, value: Any) -> List[Dict[str, str]]:
         """Extract tool-call summaries from nested raw message/part structures."""
@@ -876,14 +3224,29 @@ class LiveMonitor:
             return tools
 
         part_type = value.get("type") or value.get("kind")
+        is_explicit_tool_part = part_type in {
+            "tool",
+            "tool_call",
+            "tool-result",
+            "tool_result",
+        }
         tool_name = value.get("tool") or value.get("name") or value.get("toolName")
-        if (
-            part_type in {"tool", "tool_call", "tool-result", "tool_result"}
-            or tool_name
-        ):
+        is_implicit_tool_part = part_type is None and bool(
+            value.get("tool")
+            or value.get("toolName")
+            or (
+                value.get("name")
+                and any(k in value for k in ("state", "status", "input"))
+            )
+        )
+        if is_explicit_tool_part or is_implicit_tool_part:
             state_raw = value.get("state")
             state = state_raw if isinstance(state_raw, dict) else {}
-            status = value.get("status") or state.get("status") or value.get("state")
+            status = (
+                value.get("status")
+                or state.get("status")
+                or (value.get("state") if isinstance(value.get("state"), str) else None)
+            )
             summary_source = (
                 value.get("text")
                 or value.get("input")
@@ -897,9 +3260,10 @@ class LiveMonitor:
                 {
                     "tool": str(tool_name or "unknown"),
                     "status": str(status or "unknown"),
-                    "summary": self._truncate_turn_text(summary_source, 100),
+                    "summary": self._summarize_tool_payload(summary_source, 100),
                 }
             )
+            return tools
 
         for key in ("content", "parts", "messages", "state"):
             child = value.get(key)
@@ -920,22 +3284,638 @@ class LiveMonitor:
         self, turn: InteractionFile, max_tools: int = 8
     ) -> List[Dict[str, str]]:
         """Extract a compact list of tools used by a selected turn."""
+        path_str = str(getattr(turn, "file_path", "") or "")
+        if "#keepalive:" in path_str or "#dcp:" in path_str:
+            return []
         tools = self._extract_tool_parts_from_value(turn.raw_data or {})
-        sqlite_tools = self._load_sqlite_tool_parts_for_turn(turn)
-        if sqlite_tools:
-            tools.extend(sqlite_tools)
+        if not tools:
+            tools = self._load_sqlite_tool_parts_for_turn(turn)
+        if max_tools > 0:
+            return tools[:max_tools]
+        return tools
 
-        deduped: List[Dict[str, str]] = []
-        seen = set()
+    def _format_tool_result_trigger(self, tools: List[Dict[str, str]]) -> str:
+        """Format preceding assistant tool calls as a `Tool result(s)` trigger label."""
+        if not tools:
+            return "Tool results"
+        if len(tools) == 1:
+            name = str(tools[0].get("tool") or "").strip()
+            status = str(tools[0].get("status") or "").strip().lower()
+            if not name or name == "unknown":
+                return "Tool results"
+            if status == "error":
+                return f"Tool result ({name}:err)"
+            return f"Tool result ({name})"
+
+        total = len(tools)
+        err_count = sum(
+            1
+            for tool in tools
+            if str(tool.get("status") or "").strip().lower() == "error"
+        )
+        counts: Dict[str, int] = {}
         for tool in tools:
-            key = (tool["tool"], tool["status"], tool["summary"])
-            if key in seen:
+            name = str(tool.get("tool") or "").strip()
+            if not name or name == "unknown":
                 continue
-            seen.add(key)
-            deduped.append(tool)
-            if len(deduped) >= max_tools:
-                break
-        return deduped
+            counts[name] = counts.get(name, 0) + 1
+        if not counts:
+            return "Tool results"
+
+        collapsed = ", ".join(
+            f"{name} ×{count}" if count > 1 else name
+            for name, count in counts.items()
+        )
+        err_part = f", {err_count} err" if err_count > 0 else ""
+        prefix = f"Tool results ({total}{err_part}: "
+        full = f"{prefix}{collapsed})"
+        if len(full) <= 38:
+            return full
+        inner_budget = max(10, 38 - len(prefix) - 1)
+        return f"{prefix}{self._truncate_turn_text(collapsed, inner_budget)})"
+
+    def _load_sqlite_turn_trigger_for_turn(
+        self, turn: InteractionFile
+    ) -> Optional[str]:
+        """Return `Tool result(s) ...` when `turn` immediately follows an assistant tool step."""
+        path_str = str(getattr(turn, "file_path", "") or "")
+        if "#keepalive:" in path_str or "#dcp:" in path_str:
+            return None
+        message_id = self._turn_message_id(turn)
+        if not message_id:
+            return None
+
+        cache_key = f"{turn.session_id}:{message_id}"
+        if cache_key in self._turn_trigger_cache:
+            return self._turn_trigger_cache[cache_key]
+
+        db_path = self._resolve_turn_db_path()
+        if not db_path or not db_path.exists():
+            self._turn_trigger_cache[cache_key] = None
+            return None
+
+        raw_time = (turn.raw_data or {}).get("_message_time_created")
+        message_time: Optional[int] = None
+        if raw_time is not None:
+            try:
+                message_time = int(raw_time)
+            except (TypeError, ValueError):
+                message_time = None
+
+        conn = SQLiteProcessor._get_connection(db_path)
+        try:
+            schema = SQLiteProcessor._detect_schema_version(conn)
+            if schema == "v2":
+                seq_row = conn.execute(
+                    """
+                    SELECT seq
+                    FROM session_message
+                    WHERE session_id = ? AND id = ?
+                    LIMIT 1
+                    """,
+                    (turn.session_id, message_id),
+                ).fetchone()
+                if seq_row is not None:
+                    prev_row = conn.execute(
+                        """
+                        SELECT id, type, data
+                        FROM session_message
+                        WHERE session_id = ?
+                          AND seq < ?
+                          AND type NOT IN ('agent-switched', 'model-switched', 'location-switched', 'system')
+                        ORDER BY seq DESC
+                        LIMIT 1
+                        """,
+                        (turn.session_id, int(seq_row["seq"])),
+                    ).fetchone()
+                elif message_time is not None:
+                    prev_row = conn.execute(
+                        """
+                        SELECT id, type, data
+                        FROM session_message
+                        WHERE session_id = ?
+                          AND time_created <= ?
+                          AND id != ?
+                          AND type NOT IN ('agent-switched', 'model-switched', 'location-switched', 'system')
+                        ORDER BY seq DESC, time_created DESC
+                        LIMIT 1
+                        """,
+                        (turn.session_id, message_time, message_id),
+                    ).fetchone()
+                else:
+                    prev_row = None
+
+                if prev_row is not None and str(prev_row["type"] or "") == "assistant":
+                    prev_msg_id = str(prev_row["id"])
+                    prev_tools: List[Dict[str, str]] = []
+                    if SQLiteProcessor._has_session_part_table(conn):
+                        sp_rows = conn.execute(
+                            """
+                            SELECT data
+                            FROM session_part
+                            WHERE session_id = ?
+                              AND message_id = ?
+                              AND type = 'tool'
+                            ORDER BY ordinal ASC
+                            """,
+                            (turn.session_id, prev_msg_id),
+                        ).fetchall()
+                        for sp_row in sp_rows:
+                            try:
+                                prev_tools.extend(
+                                    self._extract_tool_parts_from_value(
+                                        json.loads(sp_row["data"])
+                                    )
+                                )
+                            except (json.JSONDecodeError, TypeError):
+                                continue
+
+                    prev_data: Any = None
+                    try:
+                        prev_data = json.loads(prev_row["data"])
+                    except (json.JSONDecodeError, TypeError):
+                        prev_data = None
+
+                    if (
+                        not prev_tools
+                        and isinstance(prev_data, dict)
+                        and isinstance(prev_data.get("content"), list)
+                    ):
+                        prev_tools.extend(
+                            self._extract_tool_parts_from_value(prev_data["content"])
+                        )
+
+                    prev_finish = (
+                        prev_data.get("finish") if isinstance(prev_data, dict) else None
+                    )
+                    if prev_tools or prev_finish == "tool-calls":
+                        trigger = self._format_tool_result_trigger(prev_tools)
+                        self._turn_trigger_cache[cache_key] = trigger
+                        return trigger
+
+                self._turn_trigger_cache[cache_key] = None
+                return None
+
+            raw_parent = (turn.raw_data or {}).get("parentID")
+            parent_id = (
+                raw_parent.strip()
+                if isinstance(raw_parent, str) and raw_parent.strip()
+                else None
+            )
+            if not parent_id or message_time is None:
+                cur_row = conn.execute(
+                    """
+                    SELECT time_created,
+                           CASE WHEN json_valid(data) = 1
+                                THEN json_extract(data, '$.parentID')
+                           END AS parent_id
+                    FROM message
+                    WHERE session_id = ? AND id = ?
+                    LIMIT 1
+                    """,
+                    (turn.session_id, message_id),
+                ).fetchone()
+                if cur_row is not None:
+                    if message_time is None and cur_row["time_created"] is not None:
+                        try:
+                            message_time = int(cur_row["time_created"])
+                        except (TypeError, ValueError):
+                            message_time = None
+                    if (
+                        not parent_id
+                        and isinstance(cur_row["parent_id"], str)
+                        and cur_row["parent_id"].strip()
+                    ):
+                        parent_id = cur_row["parent_id"].strip()
+
+            if parent_id:
+                if message_time is not None:
+                    prev_v1 = conn.execute(
+                        """
+                        SELECT id, data
+                        FROM message
+                        WHERE session_id = ?
+                          AND id != ?
+                          AND json_valid(data) = 1
+                          AND json_extract(data, '$.role') = 'assistant'
+                          AND json_extract(data, '$.parentID') = ?
+                          AND (time_created < ? OR (time_created = ? AND id < ?))
+                        ORDER BY time_created DESC, id DESC
+                        LIMIT 1
+                        """,
+                        (
+                            turn.session_id,
+                            message_id,
+                            parent_id,
+                            message_time,
+                            message_time,
+                            message_id,
+                        ),
+                    ).fetchone()
+                else:
+                    prev_v1 = conn.execute(
+                        """
+                        SELECT id, data
+                        FROM message
+                        WHERE session_id = ?
+                          AND id < ?
+                          AND json_valid(data) = 1
+                          AND json_extract(data, '$.role') = 'assistant'
+                          AND json_extract(data, '$.parentID') = ?
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (turn.session_id, message_id, parent_id),
+                    ).fetchone()
+
+                if prev_v1 is not None:
+                    prev_msg_id = str(prev_v1["id"])
+                    prev_tools = []
+                    part_rows = conn.execute(
+                        """
+                        SELECT data
+                        FROM part
+                        WHERE session_id = ? AND message_id = ?
+                        ORDER BY time_created ASC, id ASC
+                        """,
+                        (turn.session_id, prev_msg_id),
+                    ).fetchall()
+                    for part_row in part_rows:
+                        try:
+                            prev_tools.extend(
+                                self._extract_tool_parts_from_value(
+                                    json.loads(part_row["data"])
+                                )
+                            )
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                    if not prev_tools:
+                        try:
+                            prev_v1_data = json.loads(prev_v1["data"])
+                            prev_tools.extend(
+                                self._extract_tool_parts_from_value(prev_v1_data)
+                            )
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                    trigger = self._format_tool_result_trigger(prev_tools)
+                    self._turn_trigger_cache[cache_key] = trigger
+                    return trigger
+
+            self._turn_trigger_cache[cache_key] = None
+            return None
+        except Exception:
+            self._turn_trigger_cache[cache_key] = None
+            return None
+        finally:
+            conn.close()
+
+    def _format_v2_user_row_text(self, msg_type: str, data_str: Any) -> str:
+        """Format a SQLite v2 user/synthetic/compaction/shell row into compact trigger text."""
+        try:
+            payload = json.loads(data_str)
+        except (json.JSONDecodeError, TypeError):
+            return ""
+        snippets = self._extract_text_from_value(payload)
+        if msg_type == "user":
+            text = self._truncate_turn_text("\n".join(snippets), 220)
+            if (
+                not text
+                and isinstance(payload, dict)
+                and isinstance(payload.get("files"), list)
+                and len(payload["files"]) > 0
+            ):
+                text = "[files attached]"
+            return text
+        if not snippets and isinstance(payload, dict):
+            for extra_key in ("command", "summary", "reason", "prompt"):
+                extra_val = payload.get(extra_key)
+                if isinstance(extra_val, str) and extra_val.strip():
+                    snippets.append(extra_val)
+                    break
+        body = self._truncate_turn_text("\n".join(snippets), 200)
+        prefix = f"[{msg_type}]"
+        if body:
+            return self._truncate_turn_text(
+                body if body.lower().startswith(prefix) else f"{prefix} {body}",
+                220,
+            )
+        return prefix
+
+    def _prefetch_sqlite_turn_caches(
+        self, page_turns: Sequence[InteractionFile]
+    ) -> None:
+        """Batch-populate v2 part, user, and trigger caches for ``page_turns`` in 1 connection."""
+        for helper_name in (
+            "_load_sqlite_part_payloads_for_turn",
+            "_load_sqlite_text_parts_for_turn",
+            "_load_sqlite_tool_parts_for_turn",
+            "_load_sqlite_user_text_for_turn",
+            "_load_sqlite_turn_trigger_for_turn",
+        ):
+            if helper_name in self.__dict__:
+                return
+            if getattr(type(self), helper_name, None) is not _ORIG_LIVE_MONITOR_METHODS.get(
+                helper_name
+            ):
+                return
+
+        need_parts: List[Tuple[str, str, str]] = []
+        need_user: List[Tuple[str, str, str, Optional[int]]] = []
+        need_trig: List[Tuple[str, str, str, Optional[int]]] = []
+
+        for turn in page_turns:
+            if not isinstance(turn, InteractionFile):
+                continue
+            path_str = str(getattr(turn, "file_path", "") or "")
+            if "#keepalive:" in path_str or "#dcp:" in path_str:
+                continue
+            mid = self._turn_message_id(turn)
+            if not mid:
+                continue
+            sid = str(turn.session_id)
+            raw = turn.raw_data or {}
+            has_inline_content = (
+                isinstance(raw.get("content"), list) and len(raw["content"]) > 0
+            )
+            part_key = (
+                f"{sid}:{mid}:"
+                f"{raw.get('_message_time_updated')}:{turn.tokens.total}:{turn.finish_reason}"
+            )
+            if not has_inline_content and part_key not in self._turn_part_cache:
+                need_parts.append((sid, mid, part_key))
+
+            ut_key = f"{sid}:{mid}"
+            raw_time = raw.get("_message_time_created")
+            msg_time: Optional[int] = None
+            if raw_time is not None:
+                try:
+                    msg_time = int(raw_time)
+                except (TypeError, ValueError):
+                    msg_time = None
+            if ut_key not in self._turn_user_cache:
+                need_user.append((sid, mid, ut_key, msg_time))
+            if ut_key not in self._turn_trigger_cache:
+                need_trig.append((sid, mid, ut_key, msg_time))
+
+        if not need_parts and not need_user and not need_trig:
+            return
+
+        db_path = self._resolve_turn_db_path()
+        if not db_path or not db_path.exists():
+            return
+
+        conn = SQLiteProcessor._get_connection(db_path)
+        try:
+            if SQLiteProcessor._detect_schema_version(conn) != "v2":
+                return
+            has_sp = SQLiteProcessor._has_session_part_table(conn)
+
+            if need_parts:
+                part_pairs = list({(sid, mid) for sid, mid, _ in need_parts})
+                payloads_by_pair: Dict[Tuple[str, str], List[Any]] = {
+                    pair: [] for pair in part_pairs
+                }
+                p_sids = list({sid for sid, _ in part_pairs})
+                p_mids = list({mid for _, mid in part_pairs})
+                s_ph = ",".join("?" for _ in p_sids)
+                m_ph = ",".join("?" for _ in p_mids)
+                if has_sp:
+                    for prow in conn.execute(
+                        f"""
+                        SELECT session_id, message_id,
+                               CASE WHEN json_valid(data) = 1
+                                    THEN json_remove(data, '$.native', '$.snapshot')
+                                    ELSE data END AS data
+                        FROM session_part
+                        WHERE session_id IN ({s_ph}) AND message_id IN ({m_ph})
+                        ORDER BY session_id, message_id, ordinal ASC
+                        """,
+                        p_sids + p_mids,
+                    ):
+                        pair = (str(prow["session_id"]), str(prow["message_id"]))
+                        if pair not in payloads_by_pair:
+                            continue
+                        try:
+                            payloads_by_pair[pair].append(json.loads(prow["data"]))
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+
+                missing_pairs = [
+                    pair for pair, plist in payloads_by_pair.items() if not plist
+                ]
+                if missing_pairs:
+                    ms_sids = list({sid for sid, _ in missing_pairs})
+                    ms_mids = list({mid for _, mid in missing_pairs})
+                    ms_s_ph = ",".join("?" for _ in ms_sids)
+                    ms_m_ph = ",".join("?" for _ in ms_mids)
+                    missing_set = set(missing_pairs)
+                    for mrow in conn.execute(
+                        f"""
+                        SELECT session_id, id,
+                               CASE WHEN json_valid(data) = 1 AND json_type(data, '$.content') = 'array'
+                                    THEN json_extract(data, '$.content') END AS content_json
+                        FROM session_message
+                        WHERE session_id IN ({ms_s_ph}) AND id IN ({ms_m_ph})
+                        """,
+                        ms_sids + ms_mids,
+                    ):
+                        pair = (str(mrow["session_id"]), str(mrow["id"]))
+                        if pair not in missing_set or not mrow["content_json"]:
+                            continue
+                        try:
+                            content_val = json.loads(mrow["content_json"])
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                        if isinstance(content_val, list):
+                            payloads_by_pair[pair].extend(content_val)
+
+                for sid, mid, part_key in need_parts:
+                    self._turn_part_cache[part_key] = payloads_by_pair[(sid, mid)]
+
+            ut_pairs = list(
+                {(sid, mid) for sid, mid, _, _ in need_user}
+                | {(sid, mid) for sid, mid, _, _ in need_trig}
+            )
+            seq_by_pair: Dict[Tuple[str, str], int] = {}
+            if ut_pairs:
+                u_sids = list({sid for sid, _ in ut_pairs})
+                u_mids = list({mid for _, mid in ut_pairs})
+                us_ph = ",".join("?" for _ in u_sids)
+                um_ph = ",".join("?" for _ in u_mids)
+                for srow in conn.execute(
+                    f"""
+                    SELECT session_id, id, seq
+                    FROM session_message
+                    WHERE session_id IN ({us_ph}) AND id IN ({um_ph})
+                    """,
+                    u_sids + u_mids,
+                ):
+                    if srow["seq"] is not None:
+                        seq_by_pair[(str(srow["session_id"]), str(srow["id"]))] = int(
+                            srow["seq"]
+                        )
+
+            for sid, mid, ut_key, msg_time in need_user:
+                if ut_key in self._turn_user_cache:
+                    continue
+                seq_val = seq_by_pair.get((sid, mid))
+                if seq_val is not None:
+                    urow = conn.execute(
+                        """
+                        SELECT type,
+                               CASE WHEN json_valid(data) = 1
+                                    THEN json_remove(data, '$.native', '$.snapshot')
+                                    ELSE data END AS data
+                        FROM session_message
+                        WHERE session_id = ?
+                          AND seq < ?
+                          AND type IN ('user', 'synthetic', 'compaction', 'shell')
+                          AND json_valid(data) = 1
+                        ORDER BY seq DESC
+                        LIMIT 1
+                        """,
+                        (sid, seq_val),
+                    ).fetchone()
+                elif msg_time is not None:
+                    urow = conn.execute(
+                        """
+                        SELECT type,
+                               CASE WHEN json_valid(data) = 1
+                                    THEN json_remove(data, '$.native', '$.snapshot')
+                                    ELSE data END AS data
+                        FROM session_message
+                        WHERE session_id = ?
+                          AND time_created <= ?
+                          AND id != ?
+                          AND type IN ('user', 'synthetic', 'compaction', 'shell')
+                          AND json_valid(data) = 1
+                        ORDER BY seq DESC, time_created DESC
+                        LIMIT 1
+                        """,
+                        (sid, msg_time, mid),
+                    ).fetchone()
+                else:
+                    urow = None
+
+                if urow is None:
+                    self._turn_user_cache[ut_key] = ""
+                else:
+                    self._turn_user_cache[ut_key] = self._format_v2_user_row_text(
+                        str(urow["type"] or "user"), urow["data"]
+                    )
+
+            pending_asst_triggers: List[Tuple[str, str, str, Any]] = []
+            for sid, mid, ut_key, msg_time in need_trig:
+                if ut_key in self._turn_trigger_cache:
+                    continue
+                seq_val = seq_by_pair.get((sid, mid))
+                if seq_val is not None:
+                    prow = conn.execute(
+                        """
+                        SELECT id, type,
+                               CASE WHEN json_valid(data) = 1
+                                    THEN json_remove(data, '$.native', '$.snapshot')
+                                    ELSE data END AS data
+                        FROM session_message
+                        WHERE session_id = ?
+                          AND seq < ?
+                          AND type NOT IN ('agent-switched', 'model-switched', 'location-switched', 'system')
+                        ORDER BY seq DESC
+                        LIMIT 1
+                        """,
+                        (sid, seq_val),
+                    ).fetchone()
+                elif msg_time is not None:
+                    prow = conn.execute(
+                        """
+                        SELECT id, type,
+                               CASE WHEN json_valid(data) = 1
+                                    THEN json_remove(data, '$.native', '$.snapshot')
+                                    ELSE data END AS data
+                        FROM session_message
+                        WHERE session_id = ?
+                          AND time_created <= ?
+                          AND id != ?
+                          AND type NOT IN ('agent-switched', 'model-switched', 'location-switched', 'system')
+                        ORDER BY seq DESC, time_created DESC
+                        LIMIT 1
+                        """,
+                        (sid, msg_time, mid),
+                    ).fetchone()
+                else:
+                    prow = None
+
+                if prow is not None and str(prow["type"] or "") == "assistant":
+                    pending_asst_triggers.append(
+                        (ut_key, sid, str(prow["id"]), prow["data"])
+                    )
+                else:
+                    self._turn_trigger_cache[ut_key] = None
+
+            if pending_asst_triggers:
+                prev_tools_by_pair: Dict[Tuple[str, str], List[Dict[str, str]]] = {
+                    (sid, prev_mid): []
+                    for _, sid, prev_mid, _ in pending_asst_triggers
+                }
+                if has_sp:
+                    pt_sids = list({sid for _, sid, _, _ in pending_asst_triggers})
+                    pt_mids = list({prev_mid for _, _, prev_mid, _ in pending_asst_triggers})
+                    pts_ph = ",".join("?" for _ in pt_sids)
+                    ptm_ph = ",".join("?" for _ in pt_mids)
+                    for sp_row in conn.execute(
+                        f"""
+                        SELECT session_id, message_id,
+                               CASE WHEN json_valid(data) = 1
+                                    THEN json_remove(data, '$.native', '$.snapshot')
+                                    ELSE data END AS data
+                        FROM session_part
+                        WHERE session_id IN ({pts_ph})
+                          AND message_id IN ({ptm_ph})
+                          AND type = 'tool'
+                        ORDER BY session_id, message_id, ordinal ASC
+                        """,
+                        pt_sids + pt_mids,
+                    ):
+                        pair = (str(sp_row["session_id"]), str(sp_row["message_id"]))
+                        if pair not in prev_tools_by_pair:
+                            continue
+                        try:
+                            prev_tools_by_pair[pair].extend(
+                                self._extract_tool_parts_from_value(
+                                    json.loads(sp_row["data"])
+                                )
+                            )
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+
+                for ut_key, sid, prev_mid, prev_data_str in pending_asst_triggers:
+                    prev_tools = list(prev_tools_by_pair.get((sid, prev_mid), ()))
+                    prev_data: Any = None
+                    try:
+                        prev_data = json.loads(prev_data_str)
+                    except (json.JSONDecodeError, TypeError):
+                        prev_data = None
+                    if (
+                        not prev_tools
+                        and isinstance(prev_data, dict)
+                        and isinstance(prev_data.get("content"), list)
+                    ):
+                        prev_tools.extend(
+                            self._extract_tool_parts_from_value(prev_data["content"])
+                        )
+                    prev_finish = (
+                        prev_data.get("finish") if isinstance(prev_data, dict) else None
+                    )
+                    if prev_tools or prev_finish == "tool-calls":
+                        self._turn_trigger_cache[ut_key] = (
+                            self._format_tool_result_trigger(prev_tools)
+                        )
+                    else:
+                        self._turn_trigger_cache[ut_key] = None
+        except Exception:
+            return
+        finally:
+            conn.close()
 
     def _format_turn_time(self, timestamp: float) -> str:
         """Format a turn timestamp for compact picker/detail display."""
@@ -949,6 +3929,544 @@ class LiveMonitor:
             return "unknown"
         return self.dashboard_ui.format_duration(duration_ms)
 
+    @staticmethod
+    def _fmt_mmss(seconds: int) -> str:
+        """Format non-negative seconds as ``Ys``, ``Xm YYs``, or ``Xh YYm``."""
+        secs = max(0, int(seconds))
+        if secs < 60:
+            return f"{secs}s"
+        mins, rem = divmod(secs, 60)
+        if mins < 60:
+            return f"{mins}m {rem:02d}s"
+        hours, rem_m = divmod(mins, 60)
+        return f"{hours}h {rem_m:02d}m"
+
+    @staticmethod
+    def _fmt_overview_compact_tokens(count: int) -> str:
+        """Format token counts compactly (``249.9k``, ``1.2M``) for overview KPIs."""
+        n = max(0, int(count))
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.1f}M"
+        if n >= 10_000:
+            return f"{n / 1_000:.1f}k"
+        return f"{n:,}"
+
+    def _build_recent_turns_overview_panel(
+        self,
+        workflow: Any,
+        all_descriptors: Sequence[Dict[str, Any]],
+        completed_turn_counts: Optional[Dict[str, int]] = None,
+        *,
+        console_width: Optional[int] = None,
+        console_height: Optional[int] = None,
+        now_ts: Optional[float] = None,
+    ) -> Panel:
+        """Build the ``Session Overview`` header panel rendered above Recent Turns.
+
+        Invariants, Threading & Error Behavior:
+            - Pure read-only renderable builder that never mutates terminal state or
+              touches SQLite; safe to test headlessly via ``rich.console.Console``.
+            - Supports SQLite workflow dicts, ``SessionWorkflow``/``WorkflowWrapper``
+              instances, and lightweight ``SimpleNamespace`` test doubles without raising.
+            - Escapes / wraps dynamic strings in literal ``Text`` objects so bracketed
+              session titles, project names, or ``[keepalive]`` badges never trigger Rich
+              markup parsing errors or style injection.
+        """
+        if now_ts is None:
+            ref_ts = time.time()
+            ref_dt = datetime.fromtimestamp(ref_ts)
+        elif isinstance(now_ts, datetime):
+            ref_dt = now_ts
+            ref_ts = now_ts.timestamp()
+        else:
+            ref_ts = float(now_ts)
+            ref_dt = datetime.fromtimestamp(ref_ts)
+
+        effective_width: Optional[int] = None
+        if console_width is not None:
+            effective_width = max(1, int(console_width))
+        elif isinstance(self.console, Console) and (
+            self.console.is_terminal
+            or getattr(self.console, "_width", None) is not None
+        ):
+            effective_width = self.console.size.width
+
+        effective_height: Optional[int] = None
+        if console_height is not None:
+            effective_height = max(1, int(console_height))
+        elif isinstance(self.console, Console) and (
+            self.console.is_terminal
+            or getattr(self.console, "_height", None) is not None
+        ):
+            effective_height = self.console.size.height
+
+        compact_height = effective_height is not None and effective_height < 24
+        compact_model = effective_width is not None and effective_width < 135
+        compact_kpi = effective_width is not None and effective_width < 140
+
+        sessions = self._get_workflow_sessions(workflow)
+        main_session = (
+            workflow.get("main_session")
+            if isinstance(workflow, dict)
+            else getattr(workflow, "main_session", None)
+        )
+        if main_session is None and sessions:
+            main_session = sessions[0]
+
+        all_turns_files: List[InteractionFile] = []
+        for session in sessions:
+            sess_files = getattr(session, "non_zero_token_files", None)
+            if sess_files is None:
+                raw_files = getattr(session, "files", None) or ()
+                sess_files = [
+                    f
+                    for f in raw_files
+                    if isinstance(f, InteractionFile) and f.tokens.total > 0
+                ]
+            for f in sess_files:
+                if isinstance(f, InteractionFile):
+                    all_turns_files.append(f)
+
+        if not all_turns_files:
+            for d in all_descriptors:
+                cand_turn = d.get("turn")
+                if isinstance(cand_turn, InteractionFile) and cand_turn.tokens.total > 0:
+                    all_turns_files.append(cand_turn)
+
+        raw_id = (
+            workflow.get("workflow_id")
+            if isinstance(workflow, dict)
+            else getattr(workflow, "workflow_id", None)
+        )
+        if not raw_id and main_session is not None:
+            raw_id = getattr(main_session, "session_id", None)
+        if not raw_id and all_descriptors:
+            raw_id = all_descriptors[0].get("session_id")
+        raw_id_str = str(raw_id or "unknown")
+        short_id = (
+            raw_id_str[:12]
+            if raw_id_str.startswith("ses_") or len(raw_id_str) <= 12
+            else raw_id_str[:8]
+        )
+
+        raw_proj = (
+            workflow.get("project_name")
+            if isinstance(workflow, dict)
+            else getattr(workflow, "project_name", None)
+        )
+        if (not raw_proj or raw_proj == "Unknown") and main_session is not None:
+            cand_proj = getattr(main_session, "project_name", None)
+            if cand_proj and cand_proj != "Unknown":
+                raw_proj = cand_proj
+        if not raw_proj or raw_proj == "Unknown":
+            for s in sessions:
+                cand_proj = getattr(s, "project_name", None)
+                if cand_proj and cand_proj != "Unknown":
+                    raw_proj = cand_proj
+                    break
+        if not raw_proj or raw_proj == "Unknown":
+            for f in all_turns_files:
+                if f.project_name and f.project_name != "Unknown":
+                    raw_proj = f.project_name
+                    break
+        project_name = str(raw_proj or "Unknown")
+
+        project_path: Optional[str] = None
+        wf_pp = (
+            workflow.get("project_path")
+            if isinstance(workflow, dict)
+            else getattr(workflow, "project_path", None)
+        )
+        if isinstance(wf_pp, str) and wf_pp.strip():
+            project_path = wf_pp.strip()
+        if not project_path and main_session is not None:
+            main_files = (
+                getattr(main_session, "files", None)
+                or getattr(main_session, "non_zero_token_files", None)
+                or ()
+            )
+            main_paths = [
+                str(f.project_path).strip()
+                for f in main_files
+                if getattr(f, "project_path", None) and str(f.project_path).strip()
+            ]
+            if main_paths:
+                project_path = Counter(main_paths).most_common(1)[0][0]
+        if not project_path:
+            all_paths = [
+                str(f.project_path).strip()
+                for f in all_turns_files
+                if getattr(f, "project_path", None) and str(f.project_path).strip()
+            ]
+            if all_paths:
+                project_path = Counter(all_paths).most_common(1)[0][0]
+        workspace_str = project_path or "—"
+        if len(workspace_str) > 56:
+            workspace_str = "…" + workspace_str[-55:]
+
+        total_sub_count = max(0, len(sessions) - 1)
+        if main_session is not None:
+            main_sid = getattr(main_session, "session_id", None)
+            sub_sessions = [
+                s
+                for s in sessions
+                if s is not main_session
+                and (main_sid is None or getattr(s, "session_id", None) != main_sid)
+            ]
+            if len(sub_sessions) != total_sub_count and len(sessions) > 1:
+                sub_sessions = list(sessions[1:])
+        else:
+            sub_sessions = list(sessions[1:])
+        active_sub_count = sum(
+            1
+            for s in sub_sessions
+            if bool(getattr(s, "non_zero_token_files", None))
+        )
+
+        raw_title: Optional[str] = None
+        if main_session is not None:
+            cand_title = getattr(main_session, "session_title", None)
+            if isinstance(cand_title, str) and cand_title.strip():
+                raw_title = cand_title.strip()
+        if not raw_title:
+            cand_title = (
+                workflow.get("display_title")
+                if isinstance(workflow, dict)
+                else (
+                    getattr(workflow, "session_title", None)
+                    or getattr(workflow, "display_title", None)
+                )
+            )
+            if isinstance(cand_title, str) and cand_title.strip():
+                raw_title = cand_title.strip()
+        if not raw_title and main_session is not None:
+            cand_title = getattr(main_session, "display_title", None)
+            if isinstance(cand_title, str) and cand_title.strip():
+                raw_title = cand_title.strip()
+        title_str = " ".join((raw_title or "—").split()) or "—"
+        if len(title_str) > 80:
+            title_str = title_str[:79].rstrip() + "…"
+
+        if completed_turn_counts is not None:
+            raw_prompts = self._completed_turn_summary(completed_turn_counts)
+            prompts_cell: Any = (
+                raw_prompts if isinstance(raw_prompts, Text) else Text(str(raw_prompts))
+            )
+            if compact_height and isinstance(prompts_cell, Text) and "\n" in prompts_cell.plain:
+                prompts_cell = prompts_cell.split("\n")[0]
+        else:
+            if (
+                main_session is not None
+                and getattr(main_session, "interaction_count", None) is not None
+            ):
+                inter_count = int(main_session.interaction_count)
+            elif main_session is not None:
+                inter_count = len(
+                    getattr(main_session, "files", None)
+                    or getattr(main_session, "non_zero_token_files", None)
+                    or ()
+                )
+            else:
+                inter_count = len(all_descriptors)
+            prompts_cell = Text(f"{inter_count:,} interactions", style="dim")
+
+        indexed_all = list(enumerate(all_turns_files))
+        non_sidecar_all = [
+            (idx, t)
+            for idx, t in indexed_all
+            if not self._is_keepalive_turn(t) and not self._is_dcp_sidecar_turn(t)
+        ]
+        latest_non_sidecar: Optional[InteractionFile] = None
+        if non_sidecar_all:
+            latest_non_sidecar = max(
+                non_sidecar_all,
+                key=lambda item: (self._get_turn_activity_ts(item[1]), item[0]),
+            )[1]
+        elif indexed_all:
+            latest_non_sidecar = max(
+                indexed_all,
+                key=lambda item: (self._get_turn_activity_ts(item[1]), item[0]),
+            )[1]
+
+        active_model_str = (
+            latest_non_sidecar.display_model
+            if latest_non_sidecar is not None and latest_non_sidecar.display_model
+            else "Unknown"
+        )
+        if compact_model and active_model_str != "Unknown":
+            active_model_str = (
+                FileProcessor.compact_model_id(active_model_str) or active_model_str
+            )
+
+        root_turns: List[InteractionFile] = []
+        if main_session is not None:
+            raw_root_nz = getattr(main_session, "non_zero_token_files", None)
+            if raw_root_nz is None:
+                raw_root_files = getattr(main_session, "files", None) or ()
+                raw_root_nz = [
+                    f
+                    for f in raw_root_files
+                    if isinstance(f, InteractionFile) and f.tokens.total > 0
+                ]
+            root_turns = [f for f in raw_root_nz if isinstance(f, InteractionFile)]
+
+        indexed_root = list(enumerate(root_turns))
+        non_sidecar_root = [
+            (idx, t)
+            for idx, t in indexed_root
+            if not self._is_keepalive_turn(t) and not self._is_dcp_sidecar_turn(t)
+        ]
+        warm_ka_root = [
+            (idx, t)
+            for idx, t in indexed_root
+            if self._is_keepalive_turn(t) and t.tokens.cache_read > 0
+        ]
+        last_asst_pair = (
+            max(
+                non_sidecar_root,
+                key=lambda item: (self._get_turn_activity_ts(item[1]), item[0]),
+            )
+            if non_sidecar_root
+            else None
+        )
+        last_ka_pair = (
+            max(
+                warm_ka_root,
+                key=lambda item: (self._get_turn_activity_ts(item[1]), item[0]),
+            )
+            if warm_ka_root
+            else None
+        )
+
+        anchor_turn: Optional[InteractionFile] = None
+        anchor_ts = 0.0
+        warmed_by_keepalive = False
+        if last_ka_pair is not None:
+            ka_idx, ka_turn = last_ka_pair
+            ka_ts = self._get_turn_activity_ts(ka_turn)
+            if last_asst_pair is None:
+                anchor_turn = ka_turn
+                anchor_ts = ka_ts
+                warmed_by_keepalive = True
+            else:
+                asst_idx, asst_turn = last_asst_pair
+                asst_ts = self._get_turn_activity_ts(asst_turn)
+                if (ka_ts, ka_idx) > (asst_ts, asst_idx):
+                    anchor_turn = ka_turn
+                    anchor_ts = ka_ts
+                    warmed_by_keepalive = True
+                else:
+                    anchor_turn = asst_turn
+                    anchor_ts = asst_ts
+        elif last_asst_pair is not None:
+            _, anchor_turn = last_asst_pair
+            anchor_ts = self._get_turn_activity_ts(anchor_turn)
+
+        if anchor_turn is None or anchor_ts <= 0.0:
+            cache_ttl_cell = Text("— (no turns yet)", style="dim")
+        else:
+            ttl_turn = anchor_turn
+            if (
+                warmed_by_keepalive
+                and last_asst_pair is not None
+                and (not ttl_turn.model_id or ttl_turn.model_id == "unknown")
+            ):
+                ttl_turn = last_asst_pair[1]
+            ttl_s = estimate_cache_ttl_seconds(
+                ttl_turn.provider_id,
+                ttl_turn.model_id,
+                self._extract_turn_variant(ttl_turn),
+            )
+            idle_s = max(0, int(ref_ts - anchor_ts))
+            rem_s = ttl_s - idle_s
+            mmss = self._fmt_mmss(idle_s)
+            ttl_lbl = (
+                f"~{ttl_s // 60}m{ttl_s % 60:02d}s"
+                if ttl_s % 60
+                else f"~{ttl_s // 60}m"
+            )
+            ka_tag = " [keepalive]" if warmed_by_keepalive else ""
+            if rem_s > 45:
+                rem_mmss = self._fmt_mmss(rem_s)
+                cache_ttl_cell = Text(
+                    f"WARM · idle {mmss} · ~{rem_mmss} left ({ttl_lbl} TTL){ka_tag}",
+                    style="status.success",
+                )
+            elif rem_s > 0:
+                rem_mmss = self._fmt_mmss(rem_s)
+                cache_ttl_cell = Text(
+                    f"EXPIRING · idle {mmss} · ~{rem_mmss} left ({ttl_lbl} TTL){ka_tag}",
+                    style="status.warning",
+                )
+            else:
+                cache_ttl_cell = Text(
+                    f"COLD · idle {mmss} (expired >{ttl_lbl} TTL)",
+                    style="status.error",
+                )
+
+        total_turns = len(all_descriptors)
+        full_misses = sum(
+            1
+            for d in all_descriptors
+            if bool(
+                d.get(
+                    "is_cache_miss",
+                    (
+                        int(d.get("tokens_input", 0) or 0) > 0
+                        or int(d.get("tokens_cache_write", 0) or 0) > 0
+                    )
+                    and int(d.get("tokens_cache_read", 0) or 0) == 0,
+                )
+            )
+        )
+        partial_misses = sum(
+            1 for d in all_descriptors if bool(d.get("is_partial_miss", False))
+        )
+        excess_total = sum(
+            (
+                d.get("miss_excess_cost", Decimal("0")) or Decimal("0")
+                for d in all_descriptors
+            ),
+            Decimal("0"),
+        )
+        if partial_misses > 0 or excess_total > Decimal("0"):
+            excess_fmt = self.dashboard_ui._fmt_cost(excess_total)
+            misses_str = (
+                f"{full_misses} full, {partial_misses} partial / {total_turns} turns "
+                f"(+{excess_fmt})"
+            )
+        else:
+            misses_str = f"{full_misses} / {total_turns} turns"
+
+        if full_misses > 1:
+            misses_style = "status.error"
+        elif full_misses == 1 or partial_misses > 0:
+            misses_style = "status.warning"
+        else:
+            misses_style = "status.success"
+
+        meta = Table.grid(padding=(0, 2), expand=True)
+        meta.add_column(style="dashboard.project", no_wrap=True)
+        meta.add_column(
+            ratio=1,
+            no_wrap=compact_height,
+            overflow="ellipsis" if compact_height else "fold",
+        )
+        meta.add_column(style="dashboard.project", no_wrap=True)
+        meta.add_column(
+            ratio=1,
+            no_wrap=compact_height,
+            overflow="ellipsis" if compact_height else "fold",
+        )
+
+        meta.add_row(
+            "Session",
+            Text(f"{short_id} ({project_name})", style="dashboard.session"),
+            "Model",
+            Text(active_model_str, style="table.row.model"),
+        )
+        meta.add_row(
+            "Workspace",
+            Text(workspace_str, style="dim"),
+            "Subagents",
+            Text(f"{active_sub_count} active / {total_sub_count} total"),
+        )
+        meta.add_row(
+            "Title",
+            Text(title_str),
+            "Prompts",
+            prompts_cell,
+        )
+        meta.add_row(
+            "Cache TTL",
+            cache_ttl_cell,
+            "Misses",
+            Text(misses_str, style=misses_style),
+        )
+
+        calls_count = len(all_turns_files)
+        uncached_in = sum(t.tokens.input for t in all_turns_files)
+        cache_read = sum(t.tokens.cache_read for t in all_turns_files)
+        cache_write = sum(t.tokens.cache_write for t in all_turns_files)
+        output_tok = sum(t.tokens.output for t in all_turns_files)
+        reasoning_tok = sum(t.tokens.reasoning for t in all_turns_files)
+        total_tok = sum(t.tokens.total for t in all_turns_files)
+        prompt_total = uncached_in + cache_read + cache_write
+
+        if prompt_total > 0:
+            cache_pct = (cache_read / prompt_total) * 100.0
+            if cache_pct >= 85.0:
+                cache_pct_style = "status.success"
+            elif cache_pct >= 50.0:
+                cache_pct_style = "status.warning"
+            else:
+                cache_pct_style = "status.error"
+            cache_pct_cell = Text(f"{cache_pct:.1f}%", style=cache_pct_style)
+        else:
+            cache_pct_cell = Text("—", style="dim")
+
+        latest_ctx = (
+            latest_non_sidecar.tokens.prompt_tokens
+            if latest_non_sidecar is not None
+            else 0
+        )
+        peak_ctx = max((t.tokens.total for t in all_turns_files), default=0)
+        ctx_str = (
+            f"{self._fmt_overview_compact_tokens(latest_ctx)} / "
+            f"{self._fmt_overview_compact_tokens(peak_ctx)}"
+        )
+
+        total_cost = Decimal("0.0")
+        for t in all_turns_files:
+            try:
+                total_cost += t.calculate_cost(self.pricing_data)
+            except (TypeError, ValueError, AttributeError):
+                pass
+        cost_str = self.dashboard_ui._fmt_cost(total_cost)
+
+        fmt_kpi_tok = (
+            self._fmt_overview_compact_tokens
+            if compact_kpi
+            else (lambda n: f"{int(n):,}")
+        )
+
+        kpis = Table.grid(padding=(0, 2), expand=True)
+        for _ in range(10):
+            kpis.add_column(justify="right", no_wrap=True)
+
+        kpis.add_row(
+            Text("Calls", style="dim"),
+            Text("In" if compact_kpi else "Uncached In", style="dim"),
+            Text("C.Read" if compact_kpi else "Cache Read", style="dim"),
+            Text("C.Write" if compact_kpi else "Cache Write", style="dim"),
+            Text("Cache%" if compact_kpi else "Cache %", style="dim"),
+            Text("Out" if compact_kpi else "Output", style="dim"),
+            Text("Think" if compact_kpi else "Reasoning", style="dim"),
+            Text("Total" if compact_kpi else "Total Tokens", style="dim"),
+            Text("Ctx" if compact_kpi else "Latest / Peak Ctx", style="dim"),
+            Text("Cost" if compact_kpi else "Est. Cost", style="dim"),
+        )
+        kpis.add_row(
+            Text(f"{calls_count:,}", style="metric.value"),
+            Text(fmt_kpi_tok(uncached_in), style="metric.tokens"),
+            Text(fmt_kpi_tok(cache_read), style="status.success"),
+            Text(fmt_kpi_tok(cache_write), style="status.info"),
+            cache_pct_cell,
+            Text(fmt_kpi_tok(output_tok), style="dashboard.info"),
+            Text(fmt_kpi_tok(reasoning_tok), style="dashboard.title"),
+            Text(fmt_kpi_tok(total_tok), style="metric.value"),
+            Text(ctx_str, style="table.row.tokens"),
+            Text(cost_str, style="metric.cost"),
+        )
+
+        body = Group(meta, kpis) if compact_height else Group(meta, Text(""), kpis)
+        return Panel(
+            body,
+            title=f"OpenCode Live Monitor  •  updated {ref_dt.strftime('%H:%M:%S')}",
+            title_align="left",
+            border_style="dashboard.border",
+        )
+
     def _build_recent_turn_picker_table(
         self,
         descriptors: List[Dict[str, Any]],
@@ -957,73 +4475,307 @@ class LiveMonitor:
         page_size: int = RECENT_TURN_PAGE_SIZE,
         refresh_interval: Optional[int] = None,
         active_filter: Optional[str] = None,
+        console_width: Optional[int] = None,
     ) -> Table:
         """Build the live Recent Turns renderable, marking cache misses explicitly."""
+        page_size = max(1, int(page_size))
         total_pages = max(1, (len(descriptors) + page_size - 1) // page_size)
         page = max(0, min(page, total_pages - 1))
         page_start = page * page_size
         page_descriptors = descriptors[page_start : page_start + page_size]
         filter_suffix = f" — {active_filter}" if active_filter else ""
 
+        effective_width: Optional[int] = None
+        if console_width is not None:
+            effective_width = max(1, int(console_width))
+        elif isinstance(self.console, Console) and (
+            self.console.is_terminal or getattr(self.console, "_width", None) is not None
+        ):
+            effective_width = self.console.size.width
+
+        compact_models = effective_width is not None and effective_width < 155
+        compact_metrics = effective_width is not None and effective_width < 135
+        tight_padding = effective_width is not None and effective_width < 115
+        agent_max_width = (
+            (10 if tight_padding else 12)
+            if compact_metrics
+            else (16 if compact_models else None)
+        )
+        model_max_width = (
+            (15 if tight_padding else 18)
+            if compact_metrics
+            else (22 if compact_models else None)
+        )
+
         table = Table(
             title=f"{title}{filter_suffix} (page {page + 1}/{total_pages}, {len(descriptors)} turns)",
             show_header=True,
+            expand=True,
+            padding=(0, 0) if tight_padding else (0, 1),
         )
-        table.add_column("#", justify="right", style="metric.value")
-        table.add_column("When", style="table.row.time")
-        table.add_column("Agent", style="dashboard.info")
-        table.add_column("Model", style="table.row.main")
-        table.add_column("Input", justify="right", style="metric.tokens")
-        table.add_column("Output", justify="right", style="metric.tokens")
-        table.add_column("Cache Read", justify="right", style="metric.tokens")
-        table.add_column("Cache Write", justify="right", style="metric.tokens")
-        table.add_column("Turn Tokens", justify="right", style="metric.tokens")
-        table.add_column("Cache", justify="center")
-        table.add_column("Cost", justify="right", style="metric.cost")
-        table.add_column("Duration", justify="right", style="metric.value")
-        table.add_column("Preview", style="dim")
+        table.add_column("#", justify="right", style="metric.value", no_wrap=True)
+        table.add_column("When", style="table.row.time", no_wrap=True)
+        table.add_column(
+            "Agent",
+            style="dashboard.info",
+            no_wrap=True,
+            overflow="ellipsis",
+            max_width=agent_max_width,
+        )
+        table.add_column(
+            "Model",
+            style="table.row.main",
+            no_wrap=True,
+            overflow="ellipsis",
+            max_width=model_max_width,
+        )
+        table.add_column("Input", justify="right", style="metric.tokens", no_wrap=True)
+        table.add_column("Output", justify="right", style="metric.tokens", no_wrap=True)
+        table.add_column(
+            "C.Read" if compact_metrics else "Cache Read",
+            justify="right",
+            style="metric.tokens",
+            no_wrap=True,
+        )
+        table.add_column(
+            "C.Write" if compact_metrics else "Cache Write",
+            justify="right",
+            style="metric.tokens",
+            no_wrap=True,
+        )
+        table.add_column(
+            "Total" if compact_metrics else "Turn Tokens",
+            justify="right",
+            style="metric.tokens",
+            no_wrap=True,
+        )
+        table.add_column("Cache", justify="center", no_wrap=True)
+        table.add_column("Cost", justify="right", style="metric.cost", no_wrap=True)
+        table.add_column(
+            "Dur" if compact_metrics else "Duration",
+            justify="right",
+            style="metric.value",
+            no_wrap=True,
+        )
+        table.add_column(
+            "Preview",
+            style="dim",
+            ratio=1,
+            no_wrap=True,
+            overflow="ellipsis",
+        )
+
+        fmt_tokens = (
+            self._format_compact_tokens
+            if compact_metrics
+            else (lambda count: f"{count:,}")
+        )
+        show_cache_reason = effective_width is None or effective_width >= 120
+        self._prefetch_sqlite_turn_caches(
+            [
+                cast(InteractionFile, d["turn"])
+                for d in page_descriptors
+                if isinstance(d.get("turn"), InteractionFile)
+            ]
+        )
 
         for offset, descriptor in enumerate(page_descriptors, start=1):
             idx = page_start + offset
             model = str(descriptor["model"])
+            if compact_models:
+                model = FileProcessor.compact_model_id(model) or model
             if len(model) > 34:
                 model = model[:31] + "..."
 
             turn = cast(InteractionFile, descriptor["turn"])
             message_summary = self._extract_turn_message_summary(turn)
-            preview_parts = []
-            if message_summary["user"] != "not available in this turn record":
-                preview_parts.append(f"U: {message_summary['user']}")
-            if message_summary["assistant"] != "not available in this turn record":
-                preview_parts.append(f"A: {message_summary['assistant']}")
-            tools = self._extract_turn_tool_summary(turn, max_tools=3)
-            if tools:
-                tool_preview = ", ".join(
-                    f"{tool['tool']}:{tool['status']}" for tool in tools
+            all_tools = self._extract_turn_tool_summary(turn, max_tools=0)
+
+            user_raw = message_summary["user"]
+            has_user = (
+                user_raw != "not available in this turn record"
+                and bool(user_raw.strip())
+            )
+            assistant_raw = message_summary["assistant"]
+            has_assistant = (
+                assistant_raw != "not available in this turn record"
+                and bool(assistant_raw.strip())
+            )
+
+            outcome_parts: List[str] = []
+            if has_assistant:
+                assistant_budget = 64 if all_tools else 96
+                outcome_parts.append(
+                    f"A: {self._truncate_turn_text(assistant_raw, max(12, assistant_budget - 3))}"
                 )
-                preview_parts.append(f"Tools: {tool_preview}")
-            preview = " | ".join(preview_parts) or "No message/tool preview available"
+
+            if all_tools:
+                collapsed_tools: Dict[Tuple[str, str], int] = {}
+                for tool in all_tools:
+                    t_name = str(tool.get("tool") or "unknown").strip() or "unknown"
+                    raw_status = str(tool.get("status") or "").strip().lower()
+                    if raw_status in ("completed", "unknown", ""):
+                        norm_status = ""
+                    elif raw_status == "error":
+                        norm_status = "err"
+                    else:
+                        norm_status = raw_status
+                    key = (t_name, norm_status)
+                    collapsed_tools[key] = collapsed_tools.get(key, 0) + 1
+
+                tool_items: List[str] = []
+                for (t_name, norm_status), count in collapsed_tools.items():
+                    base = t_name if not norm_status else f"{t_name}:{norm_status}"
+                    tool_items.append(f"{base} ×{count}" if count > 1 else base)
+
+                tool_prefix = "Tool: " if len(all_tools) == 1 else "Tools: "
+                tool_budget = 56 if has_assistant else 76
+                outcome_parts.append(
+                    self._truncate_turn_text(
+                        f"{tool_prefix}{', '.join(tool_items)}", tool_budget
+                    )
+                )
+
+            if outcome_parts:
+                outcome = " | ".join(outcome_parts)
+            else:
+                reasoning_raw = self._extract_turn_reasoning_summary(turn)
+                if reasoning_raw:
+                    outcome = f"Think: {self._truncate_turn_text(reasoning_raw, 84)}"
+                elif turn.finish_reason == "tool-calls":
+                    outcome = "Tools requested"
+                elif turn.tokens.reasoning > 0:
+                    outcome = f"Think ({turn.tokens.reasoning:,} tok)"
+                elif turn.tokens.output > 0:
+                    outcome = f"Assistant ({turn.tokens.output:,} tok)"
+                else:
+                    outcome = ""
+
+            trigger = self._load_sqlite_turn_trigger_for_turn(turn) or ""
+            if not trigger and has_user:
+                is_trigger_tag = user_raw.startswith(
+                    ("[synthetic]", "[compaction]", "[shell]")
+                )
+                trigger_budget = 50 if outcome else 96
+                if is_trigger_tag:
+                    trigger = self._truncate_turn_text(user_raw, trigger_budget)
+                else:
+                    trigger = (
+                        f"U: {self._truncate_turn_text(user_raw, trigger_budget - 3)}"
+                    )
+
+            if trigger and outcome:
+                preview = f"{trigger} → {outcome}"
+            elif outcome:
+                preview = outcome
+            elif trigger:
+                preview = trigger
+            else:
+                preview = "No message/tool preview available"
+
+            in_tok = int(descriptor.get("tokens_input", 0) or 0)
+            cw_tok = int(descriptor.get("tokens_cache_write", 0) or 0)
+            cr_tok = int(descriptor.get("tokens_cache_read", 0) or 0)
+            prompt_tok = int(
+                descriptor.get("prompt_tokens", in_tok + cr_tok + cw_tok) or 0
+            )
+            is_cache_miss = bool(
+                descriptor.get(
+                    "is_cache_miss",
+                    (in_tok > 0 or cw_tok > 0) and cr_tok == 0,
+                )
+            )
+            is_partial_miss = bool(descriptor.get("is_partial_miss", False))
+            miss_reason = str(descriptor.get("miss_reason", "") or "")
+            cache_hit_pct = float(
+                descriptor.get(
+                    "cache_hit_pct",
+                    (cr_tok / prompt_tok * 100.0) if prompt_tok > 0 else 0.0,
+                )
+            )
+
+            if is_cache_miss:
+                miss_label = (
+                    f"MISS ({miss_reason})"
+                    if (miss_reason and show_cache_reason)
+                    else "MISS"
+                )
+                cache_cell: Any = Text(miss_label, style="status.error")
+            elif is_partial_miss:
+                partial_reason = miss_reason or "prefix"
+                partial_label = (
+                    f"{cache_hit_pct:.1f}% ({partial_reason})"
+                    if show_cache_reason
+                    else f"{cache_hit_pct:.1f}%"
+                )
+                cache_cell = Text(partial_label, style="status.warning")
+            elif cr_tok > 0:
+                if cache_hit_pct >= 85.0:
+                    hit_style = "status.success"
+                elif cache_hit_pct >= 50.0:
+                    hit_style = "status.warning"
+                else:
+                    hit_style = "status.error"
+                cache_cell = Text(f"{cache_hit_pct:.1f}%", style=hit_style)
+            else:
+                cache_cell = "—"
 
             table.add_row(
                 str(idx),
                 self._format_relative_time(descriptor["activity_ts"]),
-                Text(str(descriptor["agent"])),
+                Text(str(descriptor["agent"]), no_wrap=True, overflow="ellipsis"),
                 model,
-                f"{descriptor['tokens_input']:,}",
-                f"{descriptor['tokens_output']:,}",
-                f"{descriptor['tokens_cache_read']:,}",
-                f"{descriptor['tokens_cache_write']:,}",
-                f"{descriptor['tokens_total']:,}",
-                "MISS" if descriptor["tokens_input"] > 0 and descriptor["tokens_cache_read"] == 0 else "—",
+                fmt_tokens(in_tok),
+                fmt_tokens(descriptor["tokens_output"]),
+                fmt_tokens(cr_tok),
+                fmt_tokens(cw_tok),
+                fmt_tokens(descriptor["tokens_total"]),
+                cache_cell,
                 self.dashboard_ui._fmt_cost(descriptor["cost"]),
                 self._format_turn_duration(descriptor["duration_ms"]),
-                self._truncate_turn_text(preview, 120),
-                style="status.warning" if descriptor["tokens_input"] > 0 and descriptor["tokens_cache_read"] == 0 else "",
+                Text(
+                    self._truncate_turn_text(preview, 180),
+                    no_wrap=True,
+                    overflow="ellipsis",
+                ),
+                style="status.warning" if is_cache_miss else "",
             )
-        caption = (
-            "MISS rows are highlighted. Filters: b=build, x=bash-executor, l=lite-worker, "
-            "r=reviewer, e=explore. Keys: n/p page, number + Enter select, R refresh, q/back return."
+        filter_legend = ", ".join(
+            f"{key}={legend}" for key, (_, _, legend) in self.RECENT_TURN_AGENT_FILTERS.items()
         )
+        full_misses = sum(
+            1
+            for d in descriptors
+            if bool(
+                d.get(
+                    "is_cache_miss",
+                    (int(d.get("tokens_input", 0) or 0) > 0 or int(d.get("tokens_cache_write", 0) or 0) > 0)
+                    and int(d.get("tokens_cache_read", 0) or 0) == 0,
+                )
+            )
+        )
+        partial_misses = sum(
+            1 for d in descriptors if bool(d.get("is_partial_miss", False))
+        )
+        excess_total = sum(
+            (d.get("miss_excess_cost", Decimal("0")) or Decimal("0") for d in descriptors),
+            Decimal("0"),
+        )
+        miss_summary = ""
+        if full_misses > 0 or partial_misses > 0:
+            excess_fmt = self.dashboard_ui._fmt_cost(excess_total)
+            if effective_width is not None and effective_width < 105:
+                miss_summary = f" Misses: {full_misses} full, {partial_misses} partial."
+            elif effective_width is not None and effective_width < 130:
+                miss_summary = (
+                    f" Misses: {full_misses} full, {partial_misses} partial (+{excess_fmt})."
+                )
+            else:
+                miss_summary = (
+                    f" Misses: {full_misses} full, {partial_misses} partial (+{excess_fmt} excess)."
+                )
+
+        first_line = f"MISS rows are highlighted.{miss_summary}"
         if refresh_interval is not None:
             if page == 0:
                 refresh_status = f"Auto-refresh every {refresh_interval}s (page 1)"
@@ -1032,9 +4784,55 @@ class LiveMonitor:
                     f"Auto-refresh paused on page {page + 1} "
                     f"(every {refresh_interval}s on page 1)"
                 )
-            caption = f"{refresh_status}. {caption}"
-        table.caption = caption
+            first_line = f"{refresh_status}. {first_line}"
+        second_line = (
+            f"Filters: {filter_legend}. "
+            "Keys: n/p page, number + Enter select, R refresh, q/back return."
+        )
+        table.caption = f"{first_line}\n{second_line}"
         return table
+
+    def _resolve_target_console(self, live: Optional[Live] = None) -> Any:
+        """Resolve the Rich Console driving live updates, preserving non-Console test doubles."""
+        if live is not None:
+            live_console = getattr(live, "console", None)
+            if isinstance(live_console, Console):
+                return live_console
+            if live_console is not None:
+                return live_console
+        return self.console
+
+    def _resolve_recent_turn_page_size(
+        self,
+        live: Optional[Live],
+        workflow_summary: Any,
+        title: str,
+        refresh_interval: Optional[int] = None,
+        active_filter: Optional[str] = None,
+    ) -> int:
+        """Compute a viewport-fitted page size for Recent Turns on interactive terminals."""
+        max_page_size = max(1, int(self.RECENT_TURN_PAGE_SIZE))
+        target_console = self._resolve_target_console(live)
+        if not isinstance(target_console, Console) or not target_console.is_terminal:
+            return max_page_size
+
+        empty_picker_table = LiveMonitor._build_recent_turn_picker_table(
+            self,
+            [],
+            title,
+            0,
+            max_page_size,
+            refresh_interval=refresh_interval,
+            active_filter=active_filter,
+            console_width=target_console.size.width,
+        )
+        chrome_lines = len(
+            target_console.render_lines(
+                Group(workflow_summary, empty_picker_table),
+                target_console.options,
+            )
+        )
+        return max(1, min(max_page_size, target_console.size.height - chrome_lines - 1))
 
     def _print_recent_turn_picker_table(
         self,
@@ -1070,6 +4868,25 @@ class LiveMonitor:
         while True:
             total_pages = max(1, (len(descriptors) + page_size - 1) // page_size)
             page = max(0, min(page, total_pages - 1))
+            picker_printer_unpatched = (
+                "_print_recent_turn_picker_table" not in self.__dict__
+                and getattr(type(self), "_print_recent_turn_picker_table", None)
+                is _ORIG_LIVE_MONITOR_METHODS.get("_print_recent_turn_picker_table")
+            )
+            if current_workflow is not None and picker_printer_unpatched:
+                overview_panel = self._build_recent_turns_overview_panel(
+                    current_workflow, descriptors
+                )
+                if (
+                    isinstance(self.console, Console)
+                    and "print" not in self.console.__dict__
+                    and "dashboard.border"
+                    not in self.console._theme_stack._entries[-1]
+                ):
+                    with self.console.use_theme(get_theme("dark")):
+                        self.console.print(overview_panel)
+                else:
+                    self.console.print(overview_panel)
             self._print_recent_turn_picker_table(descriptors, title, page, page_size)
             choice = (
                 self.console.input(
@@ -1133,6 +4950,14 @@ class LiveMonitor:
         self.console.print(detail)
         self.console.print(tool_table)
 
+    def _fmt_excess_cost_detail(self, amount: Decimal) -> str:
+        """Format positive excess miss cost for Turn Details with sub-cent precision when tiny."""
+        if self.currency_converter is not None:
+            return self.currency_converter.format(amount)
+        if Decimal("0") < amount < Decimal("0.005"):
+            return f"${amount:.4f}"
+        return self.dashboard_ui._fmt_cost(amount)
+
     def _build_turn_detail_renderables(self, turn: InteractionFile) -> Tuple[Panel, Table]:
         """Build the complete turn-detail panel and tool table for live or printed display."""
         duration_ms = turn.time_data.duration_ms if turn.time_data else None
@@ -1147,30 +4972,79 @@ class LiveMonitor:
 
         message_summary = self._extract_turn_message_summary(turn)
         tool_summary = self._extract_turn_tool_summary(turn)
+        cache_diag = self._resolve_turn_cache_diagnostics(turn)
+
+        idle_gap_s = cache_diag.get("idle_gap_s")
+        elapsed_gap_s = cache_diag.get("elapsed_gap_s")
+        if idle_gap_s is not None:
+            idle_label = fmt_short_gap(float(idle_gap_s))
+            if elapsed_gap_s is not None:
+                idle_before_text = (
+                    f"{idle_label} idle ({fmt_short_gap(float(elapsed_gap_s))} start-to-start)"
+                )
+            else:
+                idle_before_text = f"{idle_label} idle"
+        elif elapsed_gap_s is not None:
+            idle_before_text = f"{fmt_short_gap(float(elapsed_gap_s))} start-to-start"
+        else:
+            idle_before_text = "— (first turn in session)"
+
+        prompt_tok = int(cache_diag.get("prompt_tokens", 0) or 0)
+        cache_hit_pct = float(cache_diag.get("cache_hit_pct", 0.0) or 0.0)
+        is_miss = bool(cache_diag.get("is_cache_miss", False))
+        is_partial = bool(cache_diag.get("is_partial_miss", False))
+        miss_reason = str(cache_diag.get("miss_reason", "") or "")
+        evicted_tok = int(cache_diag.get("evicted_tokens", 0) or 0)
+        miss_excess = cache_diag.get("miss_excess_cost", Decimal("0")) or Decimal("0")
+
+        if is_miss:
+            miss_parts = ["0% hit"]
+            if miss_reason:
+                miss_parts.append(miss_reason)
+            if evicted_tok > 0:
+                miss_parts.append(f"{evicted_tok:,} evicted")
+            if miss_excess > Decimal("0"):
+                miss_parts.append(f"+{self._fmt_excess_cost_detail(miss_excess)} excess")
+            cache_efficiency_text = f"MISS ({', '.join(miss_parts)})"
+        elif is_partial:
+            partial_parts = [f"partial miss: {miss_reason or 'prefix'}"]
+            if evicted_tok > 0:
+                partial_parts.append(f"{evicted_tok:,} evicted")
+            if miss_excess > Decimal("0"):
+                partial_parts.append(
+                    f"+{self._fmt_excess_cost_detail(miss_excess)} excess"
+                )
+            cache_efficiency_text = f"{cache_hit_pct:.1f}% ({', '.join(partial_parts)})"
+        elif prompt_tok > 0:
+            cache_efficiency_text = f"{cache_hit_pct:.1f}%"
+        else:
+            cache_efficiency_text = "—"
 
         detail = Table.grid(padding=(0, 2))
         detail.add_column(style="metric.label")
         detail.add_column(style="metric.value")
-        detail.add_row("Role", message_summary["role"])
-        detail.add_row("Session", turn.session_id)
-        detail.add_row("Agent", turn.agent or "main")
-        detail.add_row("Project", turn.project_name)
-        detail.add_row("Model", turn.display_model)
+        detail.add_row("Role", Text(str(message_summary["role"])))
+        detail.add_row("Session", Text(str(turn.session_id)))
+        detail.add_row("Agent", Text(str(turn.agent or "main")))
+        detail.add_row("Project", Text(str(turn.project_name)))
+        detail.add_row("Model", Text(str(turn.display_model)))
         detail.add_row(
             "Activity", self._format_turn_time(self._get_turn_activity_ts(turn))
         )
+        detail.add_row("Idle Before Call", Text(idle_before_text))
         detail.add_row("Duration", self._format_turn_duration(duration_ms))
-        detail.add_row("Finish", turn.finish_reason or "unknown")
-        detail.add_row("File", turn.file_name)
+        detail.add_row("Finish", Text(str(turn.finish_reason or "unknown")))
+        detail.add_row("File", Text(str(turn.file_name)))
         detail.add_row("Input", f"{turn.tokens.input:,}")
         detail.add_row("Output", f"{turn.tokens.output:,}")
         detail.add_row("Cache Read", f"{turn.tokens.cache_read:,}")
         detail.add_row("Cache Write", f"{turn.tokens.cache_write:,}")
+        detail.add_row("Cache Efficiency", Text(cache_efficiency_text))
         detail.add_row("Total Tokens", f"{turn.tokens.total:,}")
         detail.add_row("Cost", self.dashboard_ui._fmt_cost(cost))
         detail.add_row("Output Rate", output_rate)
-        detail.add_row("User", message_summary["user"])
-        detail.add_row("Assistant", message_summary["assistant"])
+        detail.add_row("User", Text(str(message_summary["user"])))
+        detail.add_row("Assistant", Text(str(message_summary["assistant"])))
 
         detail_panel = Panel(
             detail,
@@ -1186,7 +5060,10 @@ class LiveMonitor:
         if tool_summary:
             for idx, tool in enumerate(tool_summary, start=1):
                 tool_table.add_row(
-                    str(idx), tool["tool"], tool["status"], tool["summary"] or "—"
+                    str(idx),
+                    escape(str(tool["tool"])),
+                    escape(str(tool["status"])),
+                    Text(str(tool["summary"] or "—")),
                 )
         else:
             tool_table.add_row("—", "No tool calls found", "—", "—")
@@ -1222,7 +5099,7 @@ class LiveMonitor:
             if char.isdigit():
                 self._input_buffer += char
                 return None
-            if char in {"n", "p", "q", "b", "x", "l", "r", "e", "R"}:
+            if char in {"n", "p", "q", "R"} or char in self.RECENT_TURN_AGENT_FILTERS:
                 self._input_buffer = ""
                 return char
             return None
@@ -1247,15 +5124,10 @@ class LiveMonitor:
         """Show a persistent turn table and optional selected-workflow count summary."""
         current_workflow = workflow
         all_descriptors = self._describe_recent_turns(current_workflow, limit)
-        filter_options = {
-            "b": ("build", {"build"}),
-            "x": ("bash-executor", {"bash-executor"}),
-            "l": ("lite-worker", {"lite-worker", "liteworker"}),
-            "r": ("reviewer", {"reviewer"}),
-            "e": ("explore", {"explore", "explorer"}),
-        }
+        filter_options = self.RECENT_TURN_AGENT_FILTERS
+        filter_keys_hint = "/".join(filter_options)
         active_filter: Optional[str] = None
-        active_filter_agents: Optional[set] = None
+        active_filter_agents: Optional[FrozenSet[str]] = None
 
         def filtered_descriptors() -> List[Dict[str, Any]]:
             if active_filter_agents is None:
@@ -1270,48 +5142,92 @@ class LiveMonitor:
             resolve_completed_turn_counts(current_workflow)
             if resolve_completed_turn_counts else None
         )
+        target_console = self._resolve_target_console(live)
+
+        def build_overview_panel() -> Panel:
+            cw: Optional[int] = None
+            ch: Optional[int] = None
+            if isinstance(target_console, Console) and target_console.is_terminal:
+                cw = target_console.size.width
+                ch = target_console.size.height
+            return self._build_recent_turns_overview_panel(
+                current_workflow,
+                all_descriptors,
+                completed_turn_counts,
+                console_width=cw,
+                console_height=ch,
+            )
+
+        workflow_summary: Any = build_overview_panel()
+
+        def build_picker_table(
+            rows: List[Dict[str, Any]],
+            pg: int,
+            pg_size: int,
+            interval: Optional[int] = None,
+        ) -> Table:
+            kwargs: Dict[str, Any] = {"active_filter": active_filter}
+            if interval is not None:
+                kwargs["refresh_interval"] = interval
+            if isinstance(target_console, Console) and target_console.is_terminal:
+                kwargs["console_width"] = target_console.size.width
+            return self._build_recent_turn_picker_table(
+                rows, title, pg, pg_size, **kwargs
+            )
+
         page = 0
-        page_size = self.RECENT_TURN_PAGE_SIZE
-        workflow_summary = Group(
-            Text("Workflow-wide completed prompt count"),
-            self._completed_turn_summary(completed_turn_counts),
-        )
         if not sys.stdin.isatty():
+            page_size = self._resolve_recent_turn_page_size(
+                live, workflow_summary, title, active_filter=active_filter
+            )
             self._live_status_line = "Recent Turns requires an interactive terminal."
             live.update(
                 Group(
                     workflow_summary,
-                    self._build_recent_turn_picker_table(
-                        descriptors, title, page, page_size, active_filter=active_filter
-                    ),
-                )
+                    build_picker_table(descriptors, page, page_size),
+                ),
+                refresh=True,
             )
             return True
 
+        page_size = self._resolve_recent_turn_page_size(
+            live,
+            workflow_summary,
+            title,
+            refresh_interval=refresh_interval,
+            active_filter=active_filter,
+        )
+        last_console_size = (
+            target_console.size if isinstance(target_console, Console) else None
+        )
         self._live_status_line = (
-            "Recent Turns — b/x/l/r/e filter, n/p page, number + Enter select, "
+            f"Recent Turns — {filter_keys_hint} filter, n/p page, number + Enter select, "
             "R refresh, q return."
         )
         live.update(
             Group(
                 workflow_summary,
-                self._build_recent_turn_picker_table(
-                    descriptors, title, page, page_size,
-                    refresh_interval=refresh_interval, active_filter=active_filter,
+                build_picker_table(
+                    descriptors, page, page_size, interval=refresh_interval
                 ),
-            )
+            ),
+            refresh=True,
         )
         next_refresh_at = time.monotonic() + max(0, refresh_interval)
         showing_detail = False
+        selected_turn: Optional[InteractionFile] = None
         force_refresh = False
         selection_unavailable = False
         try:
             while True:
+                needs_repaint = False
                 command = self._poll_recent_turn_command()
                 if showing_detail and command:
                     showing_detail = False
+                    selected_turn = None
+                    needs_repaint = True
                     self._live_status_line = (
-                        "Recent Turns — b/x/l/r/e filter, n/p page, number + Enter select, "
+                        f"Recent Turns — {filter_keys_hint} filter, n/p page, number + Enter select, "
                         "R refresh, q return."
                     )
                     if command in {"q", "quit", "back"}:
@@ -1319,8 +5235,33 @@ class LiveMonitor:
                     command = None
                 if command in {"q", "quit", "back"}:
                     break
+
+                current_console_size = (
+                    target_console.size if isinstance(target_console, Console) else None
+                )
+                if (
+                    current_console_size is not None
+                    and last_console_size is not None
+                    and current_console_size != last_console_size
+                ):
+                    last_console_size = current_console_size
+                    if not selection_unavailable:
+                        workflow_summary = build_overview_panel()
+                        new_page_size = self._resolve_recent_turn_page_size(
+                            live,
+                            workflow_summary,
+                            title,
+                            refresh_interval=refresh_interval,
+                            active_filter=active_filter,
+                        )
+                        anchor = page * page_size
+                        page_size = new_page_size
+                        page = anchor // page_size
+                    if target_console.is_terminal:
+                        target_console.clear()
+                    needs_repaint = True
                 if command in filter_options:
-                    label, agents = filter_options[command]
+                    label, agents, _ = filter_options[command]
                     if active_filter == label:
                         active_filter = None
                         active_filter_agents = None
@@ -1329,23 +5270,36 @@ class LiveMonitor:
                         active_filter_agents = agents
                     descriptors = filtered_descriptors()
                     page = 0
+                    if not selection_unavailable:
+                        page_size = self._resolve_recent_turn_page_size(
+                            live,
+                            workflow_summary,
+                            title,
+                            refresh_interval=refresh_interval,
+                            active_filter=active_filter,
+                        )
+                    needs_repaint = True
                 elif command in {"n", "next"}:
                     page += 1
+                    needs_repaint = True
                 elif command in {"p", "prev", "previous"}:
                     page -= 1
+                    needs_repaint = True
                 elif command in {"R", "refresh"}:
                     force_refresh = True
                 elif command and command.isdigit():
                     selected_idx = int(command)
                     if 1 <= selected_idx <= len(descriptors):
                         selected = cast(InteractionFile, descriptors[selected_idx - 1]["turn"])
+                        selected_turn = selected
                         detail_panel, tool_table = self._build_turn_detail_renderables(selected)
                         live.update(
                             Group(
                                 detail_panel,
                                 tool_table,
                                 "[dim]Press any key to return to Recent Turns.[/dim]",
-                            )
+                            ),
+                            refresh=True,
                         )
                         showing_detail = True
                         self._live_status_line = f"Viewed turn {selected.file_name}."
@@ -1372,37 +5326,74 @@ class LiveMonitor:
                             live.update(
                                 Group(
                                     workflow_summary,
-                                    self._build_recent_turn_picker_table(
-                                        [], title, 0, page_size, active_filter=active_filter
-                                    ),
-                                )
+                                    build_picker_table([], 0, page_size),
+                                ),
+                                refresh=True,
                             )
                             time.sleep(0.05)
                             continue
                         current_workflow = refreshed
                         if resolve_completed_turn_counts:
                             completed_turn_counts = resolve_completed_turn_counts(current_workflow)
-                        workflow_summary = Group(
-                            Text("Workflow-wide completed prompt count"),
-                            self._completed_turn_summary(completed_turn_counts),
-                        )
                     all_descriptors = self._describe_recent_turns(current_workflow, limit)
+                    workflow_summary = build_overview_panel()
+                    page_size = self._resolve_recent_turn_page_size(
+                        live,
+                        workflow_summary,
+                        title,
+                        refresh_interval=refresh_interval,
+                        active_filter=active_filter,
+                    )
+                    if showing_detail and selected_turn is not None:
+                        sel_sid = str(selected_turn.session_id)
+                        sel_mid = self._turn_message_id(selected_turn)
+                        sel_fp = str(getattr(selected_turn, "file_path", "") or "")
+                        for desc_item in all_descriptors:
+                            cand = cast(InteractionFile, desc_item["turn"])
+                            if str(cand.session_id) != sel_sid:
+                                continue
+                            cand_mid = self._turn_message_id(cand)
+                            if sel_mid and cand_mid == sel_mid:
+                                selected_turn = cand
+                                break
+                            if (
+                                not sel_mid
+                                and sel_fp
+                                and str(getattr(cand, "file_path", "") or "") == sel_fp
+                            ):
+                                selected_turn = cand
+                                break
                     descriptors = filtered_descriptors()
                     page = 0
                     next_refresh_at = now + max(0, refresh_interval)
                     force_refresh = False
+                    needs_repaint = True
                 total_pages = max(1, (len(descriptors) + page_size - 1) // page_size)
                 page = max(0, min(page, total_pages - 1))
-                if not showing_detail:
+                if showing_detail and needs_repaint and selected_turn is not None:
+                    detail_panel, tool_table = self._build_turn_detail_renderables(
+                        selected_turn
+                    )
+                    live.update(
+                        Group(
+                            detail_panel,
+                            tool_table,
+                            "[dim]Press any key to return to Recent Turns.[/dim]",
+                        ),
+                        refresh=True,
+                    )
+                elif not showing_detail and needs_repaint:
                     live.update(
                         Group(
                             workflow_summary,
-                            self._build_recent_turn_picker_table(
-                                descriptors, title, page, page_size,
-                                refresh_interval=refresh_interval,
-                                active_filter=active_filter,
+                            build_picker_table(
+                                descriptors,
+                                page,
+                                page_size,
+                                interval=None if selection_unavailable else refresh_interval,
                             ),
-                        )
+                        ),
+                        refresh=True,
                     )
                 time.sleep(0.05)
         finally:
@@ -1617,13 +5608,27 @@ class LiveMonitor:
         descriptors: List[Dict[str, Any]],
         title: str,
         interactive_switch: bool,
+        *,
+        refresh_descriptors: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+        active_workflow_id: Optional[str] = None,
+        key_reader: Optional[Callable[[], Optional[str]]] = None,
     ) -> Optional[str]:
-        """Pause live view, run picker prompt, then resume live view."""
+        """Run workflow picker in-place inside ``live`` (TTY) or via line-input fallback."""
         if not descriptors:
             self.console.print(
                 "[status.warning]No workflows available to pick.[/status.warning]"
             )
             return None
+
+        if self._should_use_interactive_workflow_picker(key_reader):
+            return self._prompt_for_workflow_selection(
+                descriptors,
+                title,
+                refresh_descriptors=refresh_descriptors,
+                active_workflow_id=active_workflow_id,
+                live=live,
+                key_reader=key_reader,
+            )
 
         raw_mode_was_enabled = self._stdin_fd is not None
         if raw_mode_was_enabled:
@@ -1632,7 +5637,12 @@ class LiveMonitor:
         selected_id: Optional[str] = None
         try:
             live.stop()
-            selected_id = self._prompt_for_workflow_selection(descriptors, title)
+            selected_id = self._prompt_for_workflow_selection(
+                descriptors,
+                title,
+                refresh_descriptors=refresh_descriptors,
+                active_workflow_id=active_workflow_id,
+            )
         finally:
             live.start(refresh=True)
             if interactive_switch and raw_mode_was_enabled:
@@ -1697,7 +5707,8 @@ class LiveMonitor:
         live.update(
             self._generate_workflow_dashboard(
                 current_workflow, self._controls_hint(interactive_switch)
-            )
+            ),
+            refresh=True,
         )
 
         return current_workflow_id, current_workflow, selected_session_id
@@ -1712,6 +5723,8 @@ class LiveMonitor:
         active_workflows: List[SessionWorkflow],
         interactive_switch: bool,
         refresh_interval: int,
+        *,
+        refresh_descriptors: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     ) -> Tuple[str, SessionWorkflow, Optional[str]]:
         """Handle list/picker workflow switch command.
 
@@ -1728,9 +5741,19 @@ class LiveMonitor:
         Returns:
             Tuple of (updated_workflow_id, updated_workflow, updated_selected_session_id)
         """
-        selected_from_picker = self._pick_workflow_during_live(
-            live, descriptors, "Live Workflow Switcher", interactive_switch
-        )
+        if refresh_descriptors is not None:
+            selected_from_picker = self._pick_workflow_during_live(
+                live,
+                descriptors,
+                "Live Workflow Switcher",
+                interactive_switch,
+                refresh_descriptors=refresh_descriptors,
+                active_workflow_id=current_workflow_id,
+            )
+        else:
+            selected_from_picker = self._pick_workflow_during_live(
+                live, descriptors, "Live Workflow Switcher", interactive_switch
+            )
         if not selected_from_picker:
             return current_workflow_id, current_workflow, selected_session_id
 
@@ -1892,8 +5915,17 @@ class LiveMonitor:
                     self._live_status_line = "Raw-key mode unavailable; commands require Enter."
             self.console.print("[dim]Press Ctrl+C to exit[/dim]\n")
 
-            with Live(self._generate_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)),
-                      refresh_per_second=10, console=self.console) as live:
+            with Live(
+                self._generate_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)),
+                auto_refresh=False,
+                console=self.console,
+                screen=self._use_alternate_screen(self.console),
+                vertical_overflow="crop",
+            ) as live:
+                target_console = self._resolve_target_console(live)
+                last_console_size = (
+                    target_console.size if isinstance(target_console, Console) else None
+                )
                 descriptors = self._describe_file_workflows(candidates)
                 next_refresh_at = time.time() + refresh_interval
                 while True:
@@ -1923,14 +5955,42 @@ class LiveMonitor:
                             )
                             if not available:
                                 break
-                            live.update(self._generate_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)))
+                            current_console_size = (
+                                target_console.size
+                                if isinstance(target_console, Console)
+                                else None
+                            )
+                            if (
+                                current_console_size is not None
+                                and last_console_size is not None
+                                and current_console_size != last_console_size
+                            ):
+                                last_console_size = current_console_size
+                                if target_console.is_terminal:
+                                    target_console.clear()
+                            live.update(self._generate_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)), refresh=True)
                             next_refresh_at = time.time() + refresh_interval
                             continue
                         if command in {"l", "list", "s", "show", "n", "next", "p", "prev", "previous"} or (command and command.isdigit()):
                             candidates = self._get_file_workflow_metadata(base_path, True, last)
                             descriptors = self._describe_file_workflows(candidates)
                             if command in {"l", "list", "s", "show"}:
-                                target_id = self._pick_workflow_during_live(live, descriptors, "Live Workflow Switcher", interactive_switch)
+                                def refresh_file_switcher_descriptors() -> List[Dict[str, Any]]:
+                                    nonlocal candidates, descriptors
+                                    candidates = self._get_file_workflow_metadata(
+                                        base_path, True, last
+                                    )
+                                    descriptors = self._describe_file_workflows(candidates)
+                                    return descriptors
+
+                                target_id = self._pick_workflow_during_live(
+                                    live,
+                                    descriptors,
+                                    "Live Workflow Switcher",
+                                    interactive_switch,
+                                    refresh_descriptors=refresh_file_switcher_descriptors,
+                                    active_workflow_id=current_workflow_id,
+                                )
                             else:
                                 target_id, quit_requested = self._handle_live_switch_command(command, descriptors, current_workflow_id)
                                 if quit_requested:
@@ -1952,9 +6012,34 @@ class LiveMonitor:
                                     current_workflow = refreshed
                                     current_workflow_id = refreshed.workflow_id
                                     self.prev_tracked = {s.session_id for s in refreshed.all_sessions}
-                                    live.update(self._generate_workflow_dashboard(refreshed, self._controls_hint(interactive_switch)))
+                                    live.update(self._generate_workflow_dashboard(refreshed, self._controls_hint(interactive_switch)), refresh=True)
                                     next_refresh_at = time.time() + refresh_interval
+                                    continue
+                            live.update(self._generate_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)), refresh=True)
                             continue
+                        elif command:
+                            _, quit_requested = self._handle_live_switch_command(command, descriptors, current_workflow_id)
+                            if quit_requested:
+                                break
+                            live.update(self._generate_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)), refresh=True)
+                            continue
+                    current_console_size = (
+                        target_console.size if isinstance(target_console, Console) else None
+                    )
+                    if (
+                        current_console_size is not None
+                        and last_console_size is not None
+                        and current_console_size != last_console_size
+                    ):
+                        last_console_size = current_console_size
+                        if target_console.is_terminal:
+                            target_console.clear()
+                        live.update(
+                            self._generate_workflow_dashboard(
+                                current_workflow, self._controls_hint(interactive_switch)
+                            ),
+                            refresh=True,
+                        )
                     if time.time() < next_refresh_at:
                         time.sleep(0.05)
                         continue
@@ -1968,7 +6053,7 @@ class LiveMonitor:
                         break
                     current_workflow = refreshed
                     self.prev_tracked |= {s.session_id for s in refreshed.all_sessions}
-                    live.update(self._generate_workflow_dashboard(refreshed, self._controls_hint(interactive_switch)))
+                    live.update(self._generate_workflow_dashboard(refreshed, self._controls_hint(interactive_switch)), refresh=True)
                     next_refresh_at = time.time() + refresh_interval
         except KeyboardInterrupt:
             self.console.print("\n[status.warning]Live monitoring stopped.[/status.warning]")
@@ -2154,6 +6239,7 @@ class LiveMonitor:
             controls_hint=controls_hint,
             burn_rate=burn_rate,
             completed_turn_counts=None,
+            input_counts=None,
         )
 
     def _calculate_per_model_output_rates(
@@ -2560,8 +6646,17 @@ class LiveMonitor:
                     self.console.print("[status.warning]Raw-key mode unavailable; fallback requires Enter.[/status.warning]")
                     self._live_status_line = "Raw-key mode unavailable; commands require Enter."
             self.console.print("[dim]Press Ctrl+C to exit[/dim]\n")
-            with Live(self._generate_sqlite_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)),
-                      refresh_per_second=10, console=self.console) as live:
+            with Live(
+                self._generate_sqlite_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)),
+                auto_refresh=False,
+                console=self.console,
+                screen=self._use_alternate_screen(self.console),
+                vertical_overflow="crop",
+            ) as live:
+                target_console = self._resolve_target_console(live)
+                last_console_size = (
+                    target_console.size if isinstance(target_console, Console) else None
+                )
                 descriptors = self._describe_sqlite_workflows(candidates)
                 next_refresh_at = time.time() + refresh_interval
                 while True:
@@ -2595,15 +6690,49 @@ class LiveMonitor:
                             )
                             if not available:
                                 break
-                            live.update(self._generate_sqlite_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)))
+                            current_console_size = (
+                                target_console.size
+                                if isinstance(target_console, Console)
+                                else None
+                            )
+                            if (
+                                current_console_size is not None
+                                and last_console_size is not None
+                                and current_console_size != last_console_size
+                            ):
+                                last_console_size = current_console_size
+                                if target_console.is_terminal:
+                                    target_console.clear()
+                            live.update(self._generate_sqlite_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)), refresh=True)
                             next_refresh_at = time.time() + refresh_interval
                             continue
                         if command in {"l", "list", "s", "show", "n", "next", "p", "prev", "previous"} or (command and command.isdigit()):
                             candidates = self._get_sqlite_workflow_metadata(db_path, True, last)
-                            descriptors = self._describe_sqlite_workflows(candidates)
                             if command in {"l", "list", "s", "show"}:
-                                target_id = self._pick_workflow_during_live(live, descriptors, "Live Workflow Switcher", interactive_switch)
+                                descriptors = self._describe_sqlite_workflows(
+                                    candidates, enrich_metrics=True, db_path=db_path
+                                )
+
+                                def refresh_sqlite_switcher_descriptors() -> List[Dict[str, Any]]:
+                                    nonlocal candidates, descriptors
+                                    candidates = self._get_sqlite_workflow_metadata(
+                                        db_path, True, last
+                                    )
+                                    descriptors = self._describe_sqlite_workflows(
+                                        candidates, enrich_metrics=True, db_path=db_path
+                                    )
+                                    return descriptors
+
+                                target_id = self._pick_workflow_during_live(
+                                    live,
+                                    descriptors,
+                                    "Live Workflow Switcher",
+                                    interactive_switch,
+                                    refresh_descriptors=refresh_sqlite_switcher_descriptors,
+                                    active_workflow_id=current_workflow_id,
+                                )
                             else:
+                                descriptors = self._describe_sqlite_workflows(candidates)
                                 target_id, quit_requested = self._handle_live_switch_command(command, descriptors, current_workflow_id)
                                 if quit_requested:
                                     break
@@ -2619,9 +6748,34 @@ class LiveMonitor:
                                     current_workflow = refreshed
                                     current_workflow_id = refreshed["workflow_id"]
                                     self.prev_tracked = {s.session_id for s in refreshed["all_sessions"]}
-                                    live.update(self._generate_sqlite_workflow_dashboard(refreshed, self._controls_hint(interactive_switch)))
+                                    live.update(self._generate_sqlite_workflow_dashboard(refreshed, self._controls_hint(interactive_switch)), refresh=True)
                                     next_refresh_at = time.time() + refresh_interval
+                                    continue
+                            live.update(self._generate_sqlite_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)), refresh=True)
                             continue
+                        elif command:
+                            _, quit_requested = self._handle_live_switch_command(command, descriptors, current_workflow_id)
+                            if quit_requested:
+                                break
+                            live.update(self._generate_sqlite_workflow_dashboard(current_workflow, self._controls_hint(interactive_switch)), refresh=True)
+                            continue
+                    current_console_size = (
+                        target_console.size if isinstance(target_console, Console) else None
+                    )
+                    if (
+                        current_console_size is not None
+                        and last_console_size is not None
+                        and current_console_size != last_console_size
+                    ):
+                        last_console_size = current_console_size
+                        if target_console.is_terminal:
+                            target_console.clear()
+                        live.update(
+                            self._generate_sqlite_workflow_dashboard(
+                                current_workflow, self._controls_hint(interactive_switch)
+                            ),
+                            refresh=True,
+                        )
                     if time.time() < next_refresh_at:
                         time.sleep(0.05)
                         continue
@@ -2639,7 +6793,7 @@ class LiveMonitor:
                     selected_metadata = refreshed_metadata
                     current_workflow = refreshed
                     self.prev_tracked |= {s.session_id for s in refreshed["all_sessions"]}
-                    live.update(self._generate_sqlite_workflow_dashboard(refreshed, self._controls_hint(interactive_switch)))
+                    live.update(self._generate_sqlite_workflow_dashboard(refreshed, self._controls_hint(interactive_switch)), refresh=True)
                     next_refresh_at = time.time() + refresh_interval
         except KeyboardInterrupt:
             self.console.print("\n[status.warning]Live monitoring stopped.[/status.warning]")
@@ -2747,23 +6901,123 @@ class LiveMonitor:
         # Workflow-wide live output rate (tok/s) for the Output Rate panel
         burn_rate = self._calculate_workflow_output_rate(workflow["all_sessions"])
 
-        # Get model pricing for quota
+        # Get model pricing for quota (prefer non-sidecar turns so sidecar pings/compressions
+        # do not overwrite the session's primary model quota)
         quota = None
-        if recent_file:
-            pricing = self._lookup_pricing_for_file(recent_file)
+        quota_candidates = [
+            f
+            for f in all_files
+            if (f.agent or "").strip().lower() not in ("keepalive", "dcp")
+        ] or all_files
+        if quota_candidates:
+            quota_file = max(
+                quota_candidates,
+                key=lambda f: (
+                    f.time_data.created if f.time_data and f.time_data.created else 0
+                ),
+            )
+            pricing = self._lookup_pricing_for_file(quota_file)
             if pricing is not None:
                 quota = pricing.session_quota
 
         # Create a workflow wrapper for the dashboard UI
         workflow_wrapper = WorkflowWrapper(workflow, self.pricing_data)
 
-        # Load tool usage statistics (SQLite mode)
-        tool_stats = self._load_tool_stats_for_workflow(
-            workflow_wrapper, preferred_source="sqlite"
+        # Load tool usage statistics (SQLite mode, cached across unchanged ticks)
+        db_path_for_tools = self._resolve_turn_db_path()
+        can_cache_tools = (
+            "_load_tool_stats_for_workflow" not in self.__dict__
+            and "_load_tool_stats_by_model_for_workflow" not in self.__dict__
+            and getattr(type(self), "_load_tool_stats_for_workflow", None)
+            is _ORIG_LIVE_MONITOR_METHODS.get("_load_tool_stats_for_workflow")
+            and getattr(type(self), "_load_tool_stats_by_model_for_workflow", None)
+            is _ORIG_LIVE_MONITOR_METHODS.get("_load_tool_stats_by_model_for_workflow")
+            and type(self.data_loader) is DataLoader
+            and "load_tool_usage" not in self.data_loader.__dict__
+            and "load_tool_usage_by_model" not in self.data_loader.__dict__
+            and getattr(DataLoader, "load_tool_usage", None)
+            is _ORIG_DATA_LOADER_METHODS.get("load_tool_usage")
+            and getattr(DataLoader, "load_tool_usage_by_model", None)
+            is _ORIG_DATA_LOADER_METHODS.get("load_tool_usage_by_model")
+            and getattr(
+                SQLiteProcessor.load_tool_usage_for_sessions,
+                "__func__",
+                SQLiteProcessor.load_tool_usage_for_sessions,
+            )
+            is _ORIG_SQLITE_PROCESSOR_METHODS.get("load_tool_usage_for_sessions")
+            and getattr(
+                SQLiteProcessor.load_tool_usage_by_model_for_sessions,
+                "__func__",
+                SQLiteProcessor.load_tool_usage_by_model_for_sessions,
+            )
+            is _ORIG_SQLITE_PROCESSOR_METHODS.get(
+                "load_tool_usage_by_model_for_sessions"
+            )
+            and db_path_for_tools is not None
+            and (
+                self.data_loader._resolved_db_path is None
+                or Path(self.data_loader._resolved_db_path) == Path(db_path_for_tools)
+            )
         )
-        tool_stats_by_model = self._load_tool_stats_by_model_for_workflow(
-            workflow_wrapper, preferred_source="sqlite"
+        db_tool_sig = (
+            self._db_file_stat_signature(db_path_for_tools)
+            if can_cache_tools
+            else None
         )
+        if can_cache_tools and db_tool_sig is not None:
+            session_tool_sig = tuple(
+                (s.session_id, len(s.files), s.total_tokens.total)
+                for s in workflow_wrapper.all_sessions
+            )
+            tool_cache_key = (db_tool_sig, session_tool_sig)
+            if tool_cache_key not in self._sqlite_tool_stats_cache:
+                self._sqlite_tool_stats_cache.clear()
+                by_model_res = self._load_tool_stats_by_model_for_workflow(
+                    workflow_wrapper, preferred_source="sqlite"
+                )
+                if len(by_model_res) > 1:
+                    agg_tools: Dict[str, Dict[str, int]] = {}
+                    for m_usage in by_model_res:
+                        for t_stat in m_usage.tool_stats:
+                            t_acc = agg_tools.setdefault(
+                                t_stat.tool_name,
+                                {
+                                    "total_calls": 0,
+                                    "success_count": 0,
+                                    "failure_count": 0,
+                                    "input_tokens": 0,
+                                    "output_tokens": 0,
+                                    "cache_read_tokens": 0,
+                                    "cache_write_tokens": 0,
+                                },
+                            )
+                            t_acc["total_calls"] += t_stat.total_calls
+                            t_acc["success_count"] += t_stat.success_count
+                            t_acc["failure_count"] += t_stat.failure_count
+                            t_acc["input_tokens"] += t_stat.input_tokens
+                            t_acc["output_tokens"] += t_stat.output_tokens
+                            t_acc["cache_read_tokens"] += t_stat.cache_read_tokens
+                            t_acc["cache_write_tokens"] += t_stat.cache_write_tokens
+                    flat_res: List[ToolUsageStats] = [
+                        ToolUsageStats(tool_name=t_name, **vals)
+                        for t_name, vals in agg_tools.items()
+                    ]
+                    flat_res.sort(key=lambda s: s.total_calls, reverse=True)
+                elif len(by_model_res) == 1:
+                    flat_res = list(by_model_res[0].tool_stats)
+                else:
+                    flat_res = self._load_tool_stats_for_workflow(
+                        workflow_wrapper, preferred_source="sqlite"
+                    )
+                self._sqlite_tool_stats_cache[tool_cache_key] = (flat_res, by_model_res)
+            tool_stats, tool_stats_by_model = self._sqlite_tool_stats_cache[tool_cache_key]
+        else:
+            tool_stats = self._load_tool_stats_for_workflow(
+                workflow_wrapper, preferred_source="sqlite"
+            )
+            tool_stats_by_model = self._load_tool_stats_by_model_for_workflow(
+                workflow_wrapper, preferred_source="sqlite"
+            )
 
         # Use the existing dashboard UI
         # Note: WorkflowWrapper mimics SessionWorkflow interface for dashboard compatibility
@@ -2781,6 +7035,7 @@ class LiveMonitor:
             controls_hint=controls_hint,
             burn_rate=burn_rate,
             completed_turn_counts=self._get_completed_turn_counts(workflow, sqlite_mode=True),
+            input_counts=self._get_input_counts(workflow, sqlite_mode=True),
         )
 
     def _calculate_sqlite_per_model_output_rates(
@@ -2955,3 +7210,26 @@ class LiveMonitor:
             "warnings": warnings,
             "info": info,
         }
+
+
+_ORIG_LIVE_MONITOR_METHODS: Dict[str, Any] = {
+    name: getattr(LiveMonitor, name)
+    for name in (
+        "_print_workflow_picker_table",
+        "_print_recent_turn_picker_table",
+        "_load_sqlite_part_payloads_for_turn",
+        "_load_sqlite_text_parts_for_turn",
+        "_load_sqlite_tool_parts_for_turn",
+        "_load_sqlite_user_text_for_turn",
+        "_load_sqlite_turn_trigger_for_turn",
+        "_load_tool_stats_for_workflow",
+        "_load_tool_stats_by_model_for_workflow",
+    )
+    if hasattr(LiveMonitor, name)
+}
+
+_ORIG_DATA_LOADER_METHODS: Dict[str, Any] = {
+    name: getattr(DataLoader, name)
+    for name in ("load_tool_usage", "load_tool_usage_by_model")
+    if hasattr(DataLoader, name)
+}

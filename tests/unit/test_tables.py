@@ -176,3 +176,246 @@ class TestSplitProviderModel:
         )
         assert provider == "openrouter"
         assert model == "anthropic/claude-opus"
+
+
+class TestModelViewsCacheHitAndTotals:
+    """Behavior tests for Cache Hit and TOTALS rows in TableFormatter model views."""
+
+    def _render(self, renderable) -> str:
+        from io import StringIO
+        from rich.console import Console
+        from ocmonitor.ui.theme import get_theme
+
+        buf = StringIO()
+        console = Console(file=buf, width=240, theme=get_theme(), color_system=None)
+        console.print(renderable)
+        return buf.getvalue()
+
+    def test_format_cache_hit_delegates_to_token_usage(self):
+        """TableFormatter.format_cache_hit formats measured rates and zero-prompt N/A."""
+        from ocmonitor.models.session import TokenUsage
+
+        formatter = TableFormatter()
+        assert (
+            formatter.format_cache_hit(
+                TokenUsage(input=25, cache_read=75, cache_write=0, output=400)
+            )
+            == "75.0%"
+        )
+        assert formatter.format_cache_hit(TokenUsage(output=400)) == "N/A"
+
+    def test_create_daily_table_preserves_columns_without_cache_hit(self, tmp_path):
+        """Default daily table (without -b/--breakdown) keeps its original 8 columns."""
+        from datetime import date
+        from ocmonitor.models.analytics import DailyUsage
+        from ocmonitor.models.session import InteractionFile, SessionData, TokenUsage
+
+        f = tmp_path / "inter.json"
+        f.write_text("{}")
+        session = SessionData(
+            session_id="ses_1",
+            session_path=tmp_path,
+            files=[
+                InteractionFile(
+                    file_path=f,
+                    session_id="ses_1",
+                    model_id="claude-sonnet-4.5",
+                    tokens=TokenUsage(input=100, output=50, cache_read=300),
+                    raw_data={"cost": 0.12},
+                )
+            ],
+        )
+        table = TableFormatter().create_daily_table(
+            [DailyUsage(date=date(2026, 6, 1), sessions=[session])],
+            pricing_data={},
+        )
+
+        headers = [col.header for col in table.columns]
+        assert headers == [
+            "Date",
+            "Sessions",
+            "Interactions",
+            "Input Tokens",
+            "Output Tokens",
+            "Total Tokens",
+            "Cost",
+            "Models",
+        ]
+
+    def test_create_model_breakdown_table_renders_cache_hit_and_weighted_totals(self):
+        """Model table renders per-row Cache Hit and token-weighted TOTALS with deduplicated sessions."""
+        from ocmonitor.models.analytics import ModelUsageStats
+        from ocmonitor.models.session import TokenUsage
+
+        stats = [
+            ModelUsageStats(
+                display_model="anthropic/claude-sonnet-4.5",
+                total_sessions=2,
+                total_interactions=3,
+                total_tokens=TokenUsage(
+                    input=100, output=400, cache_write=0, cache_read=900
+                ),
+                total_cost=Decimal("3.00"),
+                interaction_rates=[45.0],
+            ),
+            ModelUsageStats(
+                display_model="openai/gpt-4o",
+                total_sessions=1,
+                total_interactions=2,
+                total_tokens=TokenUsage(
+                    input=100, output=200, cache_write=0, cache_read=0
+                ),
+                total_cost=Decimal("1.00"),
+                interaction_rates=[],
+            ),
+            ModelUsageStats(
+                display_model="local/output-only",
+                total_sessions=1,
+                total_interactions=1,
+                total_tokens=TokenUsage(
+                    input=0, output=50, cache_write=0, cache_read=0
+                ),
+                total_cost=Decimal("0.00"),
+                interaction_rates=[],
+            ),
+        ]
+
+        table = TableFormatter().create_model_breakdown_table(stats, total_sessions=2)
+
+        headers = [col.header for col in table.columns]
+        assert headers == [
+            "Provider",
+            "Model",
+            "Sessions",
+            "Interactions",
+            "Input Tokens",
+            "Output Tokens",
+            "Cache Write",
+            "Cache Read",
+            "Total Tokens",
+            "Cache Hit",
+            "Cost",
+            "Cost %",
+            "Speed",
+        ]
+        assert table.columns[9].justify == "right"
+
+        # Row 0: 900 / 1000 = 90.0%; Row 1: 0 / 100 = 0.0%; Row 2: 0 prompt -> N/A
+        # TOTALS (Row 3): 900 / (200 + 900 + 0) = 81.8% (token-weighted, not mean of row rates)
+        assert [str(c) for c in table.columns[9]._cells] == [
+            "90.0%",
+            "0.0%",
+            "N/A",
+            "81.8%",
+        ]
+        totals_row = [str(col._cells[3]) for col in table.columns]
+        assert totals_row == [
+            "TOTALS",
+            "",
+            "2",
+            "6",
+            "200",
+            "650",
+            "0",
+            "900",
+            "1,750",
+            "81.8%",
+            "$4.00",
+            "100.0%",
+            "",
+        ]
+        assert table.rows[-1].end_section is False
+        assert table.rows[-2].end_section is True
+
+    def test_create_model_breakdown_table_renders_blank_sessions_when_total_sessions_omitted(
+        self,
+    ):
+        """When total_sessions is None, the TOTALS Sessions cell renders blank instead of summing per-model counts."""
+        from ocmonitor.models.analytics import ModelUsageStats
+        from ocmonitor.models.session import TokenUsage
+
+        stats = [
+            ModelUsageStats(
+                display_model="anthropic/claude-sonnet-4.5",
+                total_sessions=2,
+                total_interactions=1,
+                total_tokens=TokenUsage(input=50, cache_read=50),
+                total_cost=Decimal("0.50"),
+            )
+        ]
+
+        table = TableFormatter().create_model_breakdown_table(stats)
+
+        assert str(table.columns[0]._cells[1]) == "TOTALS"
+        assert str(table.columns[2]._cells[1]) == ""
+        assert str(table.columns[9]._cells[1]) == "50.0%"
+
+    def test_create_model_breakdown_table_handles_empty_stats_list(self):
+        """Empty model breakdown still renders a zeroed TOTALS row with N/A Cache Hit and 0.0% Cost %."""
+        table = TableFormatter().create_model_breakdown_table([], total_sessions=0)
+
+        totals_row = [str(col._cells[0]) for col in table.columns]
+        assert totals_row == [
+            "TOTALS",
+            "",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "N/A",
+            "$0.00",
+            "0.0%",
+            "",
+        ]
+
+    def test_create_model_detail_panel_places_aligned_cache_hit_after_cache_write(self):
+        """Model detail panel shows Cache Hit aligned to 16 chars immediately below Cache Write."""
+        from datetime import datetime
+        from ocmonitor.models.analytics import ModelDetailStats
+        from ocmonitor.models.session import TokenUsage
+
+        stats = ModelDetailStats(
+            model_name="anthropic/claude-sonnet-4.5",
+            first_used=datetime(2026, 6, 1, 9, 0),
+            last_used=datetime(2026, 6, 2, 18, 0),
+            total_sessions=3,
+            total_days_used=2,
+            total_interactions=5,
+            total_tokens=TokenUsage(
+                input=100, output=400, cache_read=300, cache_write=100
+            ),
+            total_cost=Decimal("1.25"),
+            avg_cost_per_day=Decimal("0.625"),
+            avg_cost_per_session=Decimal("0.416"),
+            interaction_rates=[52.4],
+        )
+
+        rendered = self._render(TableFormatter().create_model_detail_panel(stats))
+        content_lines = [
+            line.strip("│ ") for line in rendered.splitlines() if line.startswith("│")
+        ]
+
+        cache_write_idx = content_lines.index("Cache Write     100")
+        assert content_lines[cache_write_idx + 1] == "Cache Hit       60.0%"
+        assert content_lines[cache_write_idx + 2] == ""
+
+    def test_create_model_detail_panel_renders_na_cache_hit_for_zero_prompt_tokens(self):
+        """Model detail panel renders N/A Cache Hit when prompt tokens equal zero."""
+        from ocmonitor.models.analytics import ModelDetailStats
+        from ocmonitor.models.session import TokenUsage
+
+        stats = ModelDetailStats(
+            model_name="local/output-only",
+            total_tokens=TokenUsage(output=250),
+        )
+
+        rendered = self._render(TableFormatter().create_model_detail_panel(stats))
+        content_lines = [
+            line.strip("│ ") for line in rendered.splitlines() if line.startswith("│")
+        ]
+
+        assert "Cache Hit       N/A" in content_lines
+

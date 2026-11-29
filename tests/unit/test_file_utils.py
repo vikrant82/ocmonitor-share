@@ -355,6 +355,110 @@ class TestMetadataDiscovery:
         assert workflow.project_name == "project"
         assert workflow.session_count == 2
 
+    def test_metadata_accumulates_picker_metrics_and_exact_cost_without_retaining_payloads(
+        self, tmp_path
+    ):
+        from decimal import Decimal
+        from ocmonitor.config import ModelPricing
+
+        session_dir = tmp_path / "ses_cost"
+        session_dir.mkdir()
+        # Turn 1: non-copilot stored cost (0.05) + reasoning excluded from visible total
+        (session_dir / "inter_0001.json").write_text(
+            json.dumps(
+                {
+                    "agent": "build",
+                    "providerID": "anthropic",
+                    "modelID": "anthropic/claude-opus-4-6",
+                    "cost": 0.05,
+                    "tokens": {
+                        "input": 2000,
+                        "output": 400,
+                        "reasoning": 999,
+                        "cache": {"read": 1000, "write": 500},
+                    },
+                    "time": {"created": 1700000001000, "completed": 1700000002000},
+                    "path": {"cwd": "/work/app"},
+                    "message": {"secret": "never-retain-me"},
+                }
+            )
+        )
+        # Turn 2: github-copilot stored cost omitting cache_write fee (subtotal = 0.03 + 0.015 + 0.003 = 0.048)
+        # cache_write fee = 4000 * 3.75 / 1e6 = 0.015 -> recovered cost = 0.063
+        (session_dir / "inter_0002.json").write_text(
+            json.dumps(
+                {
+                    "agent": "build",
+                    "providerID": "github-copilot",
+                    "modelID": "claude-sonnet-4.5",
+                    "cost": 0.048,
+                    "tokens": {
+                        "input": 10000,
+                        "output": 1000,
+                        "reasoning": 0,
+                        "cache": {"read": 10000, "write": 4000},
+                    },
+                    "time": {"created": 1700000003000, "completed": 1700000004000},
+                    "path": {"cwd": "/work/app"},
+                    "message": {"secret": "never-retain-me"},
+                }
+            )
+        )
+        # Turn 3: latest turn without stored cost; reasoning (200) billed at output rate (15.0/1M)
+        # input 5000*3/1M=0.015 + (800+200)*15/1M=0.015 + cr 20000*0.30/1M=0.006 = 0.036
+        (session_dir / "inter_0003.json").write_text(
+            json.dumps(
+                {
+                    "agent": "build",
+                    "providerID": "anthropic",
+                    "modelID": "anthropic/claude-sonnet-4.5",
+                    "tokens": {
+                        "input": 5000,
+                        "output": 800,
+                        "reasoning": 200,
+                        "cache": {"read": 20000, "write": 0},
+                    },
+                    "time": {"created": 1700000005000, "completed": 1700000006000},
+                    "path": {"cwd": "/work/app"},
+                    "message": {"secret": "never-retain-me"},
+                }
+            )
+        )
+
+        pricing = {
+            "github-copilot/claude-sonnet-4.5": ModelPricing(
+                input=Decimal("3.0"),
+                output=Decimal("15.0"),
+                cacheWrite=Decimal("3.75"),
+                cacheRead=Decimal("0.30"),
+                contextWindow=200000,
+                sessionQuota=Decimal("10.0"),
+            ),
+            "anthropic/claude-sonnet-4.5": ModelPricing(
+                input=Decimal("3.0"),
+                output=Decimal("15.0"),
+                cacheWrite=Decimal("3.75"),
+                cacheRead=Decimal("0.30"),
+                contextWindow=200000,
+                sessionQuota=Decimal("10.0"),
+            ),
+        }
+
+        (meta,) = FileProcessor.discover_session_metadata(str(tmp_path))
+        hydrated = FileProcessor.load_session_data(session_dir)
+        assert hydrated is not None
+
+        assert meta.interaction_count == 3
+        # Visible tokens = (2000+400+1000+500) + (10000+1000+10000+4000) + (5000+800+20000+0) = 54700
+        assert meta.total_tokens == 54700
+        assert meta.total_tokens == hydrated.total_tokens.total
+        assert meta.latest_prompt_tokens == 25000
+        assert meta.latest_model_id == "claude-sonnet-4.5"
+        assert meta.calculate_cost(pricing) == Decimal("0.149")
+        assert meta.calculate_cost(pricing) == hydrated.calculate_total_cost(pricing)
+        assert "raw_data" not in vars(meta)
+        assert "never-retain-me" not in repr(meta)
+
     def test_metadata_limit_candidates_and_hydrate_only_requested_ids(self, tmp_path, monkeypatch):
         self._write_session(tmp_path, "ses_old", "main", "/work/old", 1700000000000)
         selected = self._write_session(tmp_path, "ses_selected", "main", "/work/selected", 1700001000000)

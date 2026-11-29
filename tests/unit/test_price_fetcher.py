@@ -461,3 +461,208 @@ class TestMapModelsDevToLocal:
         
         assert "gpt-4-turbo" in result
         assert "openai/gpt-4-turbo" in result
+
+    def test_map_current_models_dev_top_level_schema_and_cost_keys(self):
+        """Test current models.dev top-level provider map and input/output/cache_read/cache_write keys."""
+        payload = {
+            "anthropic": {
+                "id": "anthropic",
+                "models": {
+                    "claude-opus-4-7": {
+                        "id": "claude-opus-4-7",
+                        "cost": {
+                            "input": 5.00,
+                            "output": 25.00,
+                            "cache_write": 6.25,
+                            "cache_read": 0.50,
+                        },
+                        "limit": {
+                            "context": 1000000,
+                            "output": 128000,
+                        },
+                    }
+                },
+            },
+            "openai": {
+                "id": "openai",
+                "models": {
+                    "gpt-5.4": {
+                        "id": "gpt-5.4",
+                        "cost": {
+                            "input": 2.50,
+                            "output": 15.00,
+                            "cache_read": 0.25,
+                        },
+                        "limit": {
+                            "context": 1050000,
+                        },
+                    }
+                },
+            },
+        }
+
+        result = map_models_dev_to_local(payload)
+
+        for key in ("claude-opus-4-7", "anthropic/claude-opus-4-7"):
+            assert result[key] == {
+                "input": 5.00,
+                "output": 25.00,
+                "cacheWrite": 6.25,
+                "cacheRead": 0.50,
+                "contextWindow": 1000000,
+                "sessionQuota": 0.0,
+            }
+
+        for key in ("gpt-5.4", "openai/gpt-5.4"):
+            assert result[key] == {
+                "input": 2.50,
+                "output": 15.00,
+                "cacheWrite": 0.0,
+                "cacheRead": 0.25,
+                "contextWindow": 1050000,
+                "sessionQuota": 0.0,
+            }
+
+    def test_map_canonical_tiers_outranks_context_over_200k_and_defaults_optional_tier_cache_rates(
+        self,
+    ):
+        """Canonical cost.tiers[] outranks context_over_200k and defaults omitted tier cache rates to 0.0."""
+        payload = {
+            "openai": {
+                "models": {
+                    "gpt-5.6-luna": {
+                        "cost": {
+                            "input": 0.2,
+                            "output": 1.2,
+                            "cache_read": 0.02,
+                            "tiers": [
+                                {
+                                    "input": 0.4,
+                                    "output": 1.8,
+                                    "cache_read": 0.04,
+                                    "tier": {"type": "context", "size": 272000},
+                                }
+                            ],
+                            "context_over_200k": {
+                                "input": 0.4,
+                                "output": 1.8,
+                                "cache_read": 0.04,
+                            },
+                        },
+                        "limit": {"context": 1050000},
+                    }
+                }
+            },
+            "github-copilot": {
+                "models": {
+                    "claude-haiku-5.5": {
+                        "cost": {
+                            "input": 0.1,
+                            "output": 0.5,
+                            "cache_read": 0.01,
+                            "cache_write": 0.125,
+                            "tiers": [
+                                {
+                                    "input": 0.5,
+                                    "output": 2.5,
+                                    "cache_read": 0.05,
+                                    "cache_write": 0.625,
+                                    "tier": {"type": "context", "size": 100000},
+                                }
+                            ],
+                        },
+                        "limit": {"context": 1000000},
+                    }
+                }
+            },
+            "legacy-provider": {
+                "models": {
+                    "legacy-tiered": {
+                        "cost": {
+                            "input": 1.0,
+                            "output": 5.0,
+                            "context_over_200k": {
+                                "input": 2.0,
+                                "output": 10.0,
+                            },
+                        },
+                        "limit": {"context": 400000},
+                    }
+                }
+            },
+        }
+
+        result = map_models_dev_to_local(payload)
+
+        assert result["openai/gpt-5.6-luna"]["tiers"] == [
+            {
+                "input": 0.4,
+                "output": 1.8,
+                "cache_read": 0.04,
+                "cache_write": 0.0,
+                "tier": {"type": "context", "size": 272000},
+            }
+        ]
+        assert result["github-copilot/claude-haiku-5.5"]["tiers"] == [
+            {
+                "input": 0.5,
+                "output": 2.5,
+                "cache_read": 0.05,
+                "cache_write": 0.625,
+                "tier": {"type": "context", "size": 100000},
+            }
+        ]
+        assert result["legacy-provider/legacy-tiered"]["tiers"] == [
+            {
+                "input": 2.0,
+                "output": 10.0,
+                "cache_read": 0.0,
+                "cache_write": 0.0,
+                "tier": {"type": "context", "size": 200000},
+            }
+        ]
+
+    def test_packaged_models_json_includes_refreshed_copilot_and_configured_models(
+        self,
+    ):
+        """Packaged models.json loads all 37 Copilot models and refreshed configured provider models."""
+        from decimal import Decimal
+        from ocmonitor.config import ConfigManager
+
+        pricing = ConfigManager().load_pricing_data(no_remote=True)
+        copilot_keys = [k for k in pricing if k.startswith("github-copilot/")]
+        assert len(copilot_keys) == 37
+
+        opus = pricing["github-copilot/claude-opus-5.5"]
+        assert (opus.input, opus.output, opus.cache_read, opus.cache_write) == (
+            Decimal("4"),
+            Decimal("20"),
+            Decimal("0.2"),
+            Decimal("5"),
+        )
+
+        haiku = pricing["github-copilot/claude-haiku-5.5"]
+        assert haiku.resolve_rates(100000) == (
+            Decimal("0.1"),
+            Decimal("0.5"),
+            Decimal("0.125"),
+            Decimal("0.01"),
+        )
+        assert haiku.resolve_rates(100001) == (
+            Decimal("0.5"),
+            Decimal("2.5"),
+            Decimal("0.625"),
+            Decimal("0.05"),
+        )
+
+        for required_key in (
+            "github-copilot/gemini-4-carbon",
+            "github-copilot/gpt-6.1-sol",
+            "github-copilot/gpt-5.6-luna",
+            "openai/gpt-6.1-sol",
+            "openai/gpt-5.6-luna",
+            "anthropic/claude-opus-5.5",
+            "alibaba/qwen3.8-max",
+            "zhipuai/glm-5.3",
+        ):
+            assert required_key in pricing

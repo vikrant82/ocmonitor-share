@@ -227,18 +227,96 @@ def get_remote_payload(
             release_lock(lock_path)
 
 
+def _extract_rate(
+    cost_obj: Dict[str, Any], primary_key: str, legacy_key: Optional[str] = None
+) -> Any:
+    """Extract a rate field preserving explicit zero values and defaulting None/missing to 0.0."""
+    if primary_key in cost_obj and cost_obj[primary_key] is not None:
+        return cost_obj[primary_key]
+    if legacy_key and legacy_key in cost_obj and cost_obj[legacy_key] is not None:
+        return cost_obj[legacy_key]
+    return 0.0
+
+
+def _extract_cost_tiers(cost: Dict[str, Any]) -> list[Dict[str, Any]]:
+    """Extract canonical context tiers from a models.dev cost object.
+
+    Canonical ``cost.tiers`` entries outrank legacy ``cost.context_over_200k``
+    because ``context_over_200k`` loses the actual token threshold (e.g. 100k or 272k).
+    """
+    mapped_tiers: list[Dict[str, Any]] = []
+    raw_tiers = cost.get("tiers")
+
+    if isinstance(raw_tiers, list) and len(raw_tiers) > 0:
+        for tier_item in raw_tiers:
+            if not isinstance(tier_item, dict):
+                continue
+            tier_meta = tier_item.get("tier")
+            if not isinstance(tier_meta, dict) or tier_meta.get("type") != "context":
+                continue
+            size = tier_meta.get("size")
+            if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+                continue
+            raw_in = _extract_rate(tier_item, "input", "prompt")
+            raw_out = _extract_rate(tier_item, "output", "completion")
+            mapped_tiers.append(
+                {
+                    "input": raw_in,
+                    "output": raw_out,
+                    "cache_read": _extract_rate(
+                        tier_item, "cache_read", "input_cache_read"
+                    ),
+                    "cache_write": _extract_rate(
+                        tier_item, "cache_write", "input_cache_write"
+                    ),
+                    "tier": {
+                        "type": "context",
+                        "size": size,
+                    },
+                }
+            )
+        return mapped_tiers
+
+    over_200k = cost.get("context_over_200k")
+    if isinstance(over_200k, dict) and (
+        "input" in over_200k or "prompt" in over_200k
+    ):
+        mapped_tiers.append(
+            {
+                "input": _extract_rate(over_200k, "input", "prompt"),
+                "output": _extract_rate(over_200k, "output", "completion"),
+                "cache_read": _extract_rate(
+                    over_200k, "cache_read", "input_cache_read"
+                ),
+                "cache_write": _extract_rate(
+                    over_200k, "cache_write", "input_cache_write"
+                ),
+                "tier": {
+                    "type": "context",
+                    "size": 200000,
+                },
+            }
+        )
+
+    return mapped_tiers
+
+
 def map_models_dev_to_local(payload: dict) -> Dict[str, Dict[str, Any]]:
     """Convert models.dev response to local pricing dict format.
     
     Maps remote fields to local pricing schema:
-    - cost.prompt -> input
-    - cost.completion -> output
-    - cost.input_cache_write -> cacheWrite
-    - cost.input_cache_read -> cacheRead
+    - cost.input (or legacy cost.prompt) -> input
+    - cost.output (or legacy cost.completion) -> output
+    - cost.cache_write (or legacy cost.input_cache_write) -> cacheWrite
+    - cost.cache_read (or legacy cost.input_cache_read) -> cacheRead
+    - cost.tiers (or legacy cost.context_over_200k fallback) -> tiers
     - limit.context -> contextWindow
     - sessionQuota is not provided, defaults to 0.0
     
+    Supports both the current top-level provider map (``{provider_id: {"models": ...}}``)
+    and the legacy ``{"providers": {provider_id: {"models": ...}}}`` wrapper.
     Generates both bare model IDs and provider-prefixed IDs for compatibility.
+    Malformed payloads or non-dict entries are skipped without raising.
     
     Args:
         payload: Raw models.dev API response
@@ -251,9 +329,16 @@ def map_models_dev_to_local(payload: dict) -> Dict[str, Dict[str, Any]]:
     if not isinstance(payload, dict):
         return result
     
-    providers = payload.get('providers', {})
-    if not isinstance(providers, dict):
-        return result
+    if "providers" in payload:
+        providers = payload.get("providers")
+        if not isinstance(providers, dict):
+            return result
+    else:
+        providers = {
+            k: v
+            for k, v in payload.items()
+            if isinstance(v, dict) and isinstance(v.get("models"), dict)
+        }
     
     for provider_id, provider_data in providers.items():
         if not isinstance(provider_data, dict):
@@ -270,16 +355,29 @@ def map_models_dev_to_local(payload: dict) -> Dict[str, Dict[str, Any]]:
             # Extract cost and limit data
             cost = model_data.get('cost', {}) or {}
             limit = model_data.get('limit', {}) or {}
+            if not isinstance(cost, dict):
+                cost = {}
+            if not isinstance(limit, dict):
+                limit = {}
+            
+            raw_input = _extract_rate(cost, 'input', 'prompt')
+            raw_output = _extract_rate(cost, 'output', 'completion')
+            raw_cache_write = _extract_rate(cost, 'cache_write', 'input_cache_write')
+            raw_cache_read = _extract_rate(cost, 'cache_read', 'input_cache_read')
+            raw_context = limit.get('context')
             
             # Build pricing entry
-            pricing = {
-                'input': cost.get('prompt', 0.0) or 0.0,
-                'output': cost.get('completion', 0.0) or 0.0,
-                'cacheWrite': cost.get('input_cache_write', 0.0) or 0.0,
-                'cacheRead': cost.get('input_cache_read', 0.0) or 0.0,
-                'contextWindow': limit.get('context', 0) or 0,
+            pricing: Dict[str, Any] = {
+                'input': raw_input,
+                'output': raw_output,
+                'cacheWrite': raw_cache_write,
+                'cacheRead': raw_cache_read,
+                'contextWindow': raw_context if raw_context is not None else 0,
                 'sessionQuota': 0.0,  # Not provided by models.dev
             }
+            tiers = _extract_cost_tiers(cost)
+            if tiers:
+                pricing['tiers'] = tiers
             
             # Generate keys
             provider_id_lower = provider_id.lower()
@@ -288,11 +386,21 @@ def map_models_dev_to_local(payload: dict) -> Dict[str, Dict[str, Any]]:
             # Bare model ID (lowercase)
             bare_key = model_id_lower
             if bare_key not in result:
-                result[bare_key] = pricing.copy()
+                bare_copy = pricing.copy()
+                if 'tiers' in bare_copy:
+                    bare_copy['tiers'] = [
+                        {**t, 'tier': dict(t['tier'])} for t in pricing['tiers']
+                    ]
+                result[bare_key] = bare_copy
             
             # Provider-prefixed model ID (lowercase)
             prefixed_key = f"{provider_id_lower}/{model_id_lower}"
             if prefixed_key not in result:
-                result[prefixed_key] = pricing.copy()
+                prefixed_copy = pricing.copy()
+                if 'tiers' in prefixed_copy:
+                    prefixed_copy['tiers'] = [
+                        {**t, 'tier': dict(t['tier'])} for t in pricing['tiers']
+                    ]
+                result[prefixed_key] = prefixed_copy
     
     return result
