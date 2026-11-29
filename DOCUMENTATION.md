@@ -2,6 +2,8 @@
 
 Welcome to the complete documentation for OpenCode Monitor, a powerful CLI tool for monitoring and analyzing your OpenCode AI coding sessions.
 
+**OpenCode v2 only** — this fork targets OpenCode v2 (SQLite `opencode.db`) exclusively. OpenCode v1 and legacy JSON-file storage are not supported; no fixes or compatibility work will be done for them.
+
 > **📸 Screenshots**: Throughout this documentation, you'll find clickable screenshot references that show actual command outputs. These screenshots are located in the `screenshots/` directory. To add your own screenshots, replace the placeholder PNG files with actual screenshots of your terminal output.
 
 **🆕 Recent Updates**: This documentation reflects the latest improvements including professional UI redesign, project analytics, session time tracking, and enhanced live dashboard features.
@@ -149,7 +151,7 @@ nano ~/.config/ocmonitor/config.toml
 Your configuration file should contain:
 ```toml
 [paths]
-messages_dir = "~/.local/share/opencode/storage/message"
+database_file = "~/.local/share/opencode/opencode.db"
 export_dir = "./exports"
 
 [ui]
@@ -183,7 +185,7 @@ source ~/.bashrc  # or ~/.zshrc
 # Show current configuration
 ocmonitor config show
 
-# Analyze all your sessions (auto-detects SQLite or files)
+# Analyze all your OpenCode v2 sessions from SQLite
 ocmonitor sessions
 
 # Get a weekly breakdown
@@ -192,24 +194,19 @@ ocmonitor weekly
 # Start live monitoring
 ocmonitor live
 
-# Force specific data source
+# Select the OpenCode v2 SQLite data source explicitly
 ocmonitor live --source sqlite
-ocmonitor sessions --source files
+ocmonitor sessions --source sqlite
 ```
 
 ### Default OpenCode Storage Locations
 
-OpenCode v1.2.0+ uses SQLite database:
+OpenCode v2 stores session data in SQLite at:
 ```
 ~/.local/share/opencode/opencode.db
 ```
 
-Legacy versions (< v1.2.0) use flat JSON files:
-```
-~/.local/share/opencode/storage/message/
-```
-
-The tool automatically detects and uses the appropriate source. Use `--source` flag to force a specific backend.
+This is the only supported session data source. Set `database_file` in the configuration to use a different database path.
 
 ---
 
@@ -252,10 +249,10 @@ Analyze a single coding session in detail.
 
 ```bash
 # Analyze a specific session directory
-ocmonitor session ~/.local/share/opencode/storage/message/ses_20250118_143022
+ocmonitor session ses_20250118_143022
 
 # With JSON output
-ocmonitor session ~/.local/share/opencode/storage/message/ses_20250118_143022 --format json
+ocmonitor session ses_20250118_143022 --format json
 ```
 
 **Example Output:**
@@ -268,21 +265,17 @@ ocmonitor session ~/.local/share/opencode/storage/message/ses_20250118_143022 --
 ```
 
 #### `ocmonitor sessions [path]`
-Analyze all sessions with summary statistics. Auto-detects SQLite database or legacy files.
+Analyze all sessions with summary statistics from the OpenCode v2 SQLite database.
 
 ```bash
-# Analyze all sessions (auto-detect source)
+# Analyze all sessions using the configured SQLite database
 ocmonitor sessions
-
-# Specify path (legacy files only)
-ocmonitor sessions ~/.local/share/opencode/storage/message
 
 # Limit to recent sessions
 ocmonitor sessions --limit 10
 
-# Force specific source
+# Explicitly select SQLite
 ocmonitor sessions --source sqlite
-ocmonitor sessions --source files
 
 # JSON format for programmatic use
 ocmonitor sessions --format json
@@ -303,13 +296,13 @@ Daily usage breakdown with cost and token analysis.
 
 ```bash
 # Daily breakdown
-ocmonitor daily ~/.local/share/opencode/storage/message
+ocmonitor daily ~/.local/share/opencode/opencode.db
 
 # With per-model breakdown
-ocmonitor daily ~/.local/share/opencode/storage/message --breakdown
+ocmonitor daily ~/.local/share/opencode/opencode.db --breakdown
 
 # JSON output
-ocmonitor daily ~/.local/share/opencode/storage/message --format json
+ocmonitor daily ~/.local/share/opencode/opencode.db --format json
 ```
 
 **Example Output:**
@@ -325,17 +318,17 @@ Weekly usage patterns and trends with customizable week start days.
 
 ```bash
 # Default (Monday start)
-ocmonitor weekly ~/.local/share/opencode/storage/message
+ocmonitor weekly ~/.local/share/opencode/opencode.db
 
 # Custom week start days
-ocmonitor weekly ~/.local/share/opencode/storage/message --start-day sunday
-ocmonitor weekly ~/.local/share/opencode/storage/message --start-day friday
+ocmonitor weekly ~/.local/share/opencode/opencode.db --start-day sunday
+ocmonitor weekly ~/.local/share/opencode/opencode.db --start-day friday
 
 # With per-model breakdown
-ocmonitor weekly ~/.local/share/opencode/storage/message --start-day sunday --breakdown
+ocmonitor weekly ~/.local/share/opencode/opencode.db --start-day sunday --breakdown
 
 # Specific year with custom week start
-ocmonitor weekly ~/.local/share/opencode/storage/message --year 2025 --start-day wednesday
+ocmonitor weekly ~/.local/share/opencode/opencode.db --year 2025 --start-day wednesday
 ```
 
 **Supported Days:** `monday`, `tuesday`, `wednesday`, `thursday`, `friday`, `saturday`, `sunday`
@@ -351,10 +344,10 @@ Monthly usage analysis and cost tracking.
 
 ```bash
 # Monthly breakdown
-ocmonitor monthly ~/.local/share/opencode/storage/message
+ocmonitor monthly ~/.local/share/opencode/opencode.db
 
 # With per-model breakdown
-ocmonitor monthly ~/.local/share/opencode/storage/message --breakdown
+ocmonitor monthly ~/.local/share/opencode/opencode.db --breakdown
 ```
 
 ### 3. Model Analysis Commands
@@ -364,10 +357,10 @@ Detailed breakdown of usage per AI model.
 
 ```bash
 # Model usage statistics
-ocmonitor models ~/.local/share/opencode/storage/message
+ocmonitor models ~/.local/share/opencode/opencode.db
 
 # JSON format
-ocmonitor models ~/.local/share/opencode/storage/message --format json
+ocmonitor models ~/.local/share/opencode/opencode.db --format json
 ```
 
 **Example Output:**
@@ -438,7 +431,7 @@ Total tool calls: 1,620  1,560 succeeded  60 failed  Overall: 96%
 | `--format, -f` | Output format (`table`, `json`, `csv`) | `-f json` |
 
 **Notes:**
-- Requires SQLite database (OpenCode v1.2.0+). File-based storage is not supported for this command.
+- Requires the OpenCode v2 SQLite database at `~/.local/share/opencode/opencode.db`.
 - Success rate colors: green ≥90%, yellow ≥70%, red <70%
 - Output speed (p50) excludes tool-call-only interactions and interactions under 100 output tokens
 
@@ -447,16 +440,16 @@ Analyze AI usage costs and token consumption by coding project.
 
 ```bash
 # Project usage breakdown
-ocmonitor projects ~/.local/share/opencode/storage/message
+ocmonitor projects ~/.local/share/opencode/opencode.db
 
 # Filter by date range
-ocmonitor projects ~/.local/share/opencode/storage/message --start-date 2024-01-01 --end-date 2024-01-31
+ocmonitor projects ~/.local/share/opencode/opencode.db --start-date 2024-01-01 --end-date 2024-01-31
 
 # JSON format for detailed analysis
-ocmonitor projects ~/.local/share/opencode/storage/message --format json
+ocmonitor projects ~/.local/share/opencode/opencode.db --format json
 
 # CSV format for spreadsheet analysis
-ocmonitor projects ~/.local/share/opencode/storage/message --format csv
+ocmonitor projects ~/.local/share/opencode/opencode.db --format csv
 ```
 
 **Features:**
@@ -490,10 +483,10 @@ Real-time monitoring dashboard that updates automatically.
 
 ```bash
 # Start live monitoring (updates every 5 seconds)
-ocmonitor live ~/.local/share/opencode/storage/message
+ocmonitor live ~/.local/share/opencode/opencode.db
 
 # Custom refresh interval (in seconds)
-ocmonitor live ~/.local/share/opencode/storage/message --refresh 10
+ocmonitor live ~/.local/share/opencode/opencode.db --refresh 10
 ```
 
 **Features:**
@@ -502,14 +495,14 @@ ocmonitor live ~/.local/share/opencode/storage/message --refresh 10
 - ⏱️ Live session duration with 5-hour progress bar and color-coded time alerts
 - 📈 Token usage updates and context window monitoring; the Tokens pane shows the cumulative cache-hit rate for the session, or the combined workflow when sub-agents are included
 - 📊 Compact per-agent/model metrics show `Completed prompts: 16 | Cache Hit: 97.0% | Inputs (approx): 1,234`; each agent's input estimate and cumulative cache rate repeat across its model panes
-- 📥 SQLite-mode dashboards estimate user-input message counts per agent plus separate workflow-total and unattributed counts; file mode or unavailable/corrupt SQLite data displays `N/A`
+- 📥 Dashboards estimate user-input message counts per agent plus separate workflow-total and unattributed counts; unavailable or corrupt SQLite data displays `N/A`
 - 🚦 Color-coded status indicators (green/orange/yellow/red based on time elapsed)
 - 📂 Project name display for better context awareness
 - 📝 Human-readable session titles replacing cryptic session IDs
 - 🎨 Clean, professional styling with optimal space utilization
 - 🔧 **Tool Usage Stats** - Real-time success rates for tools (bash, read, edit, etc.)
 
-The dashboard cache-hit rate includes all prompt usage, including the first request, and is calculated as `100 × cache_read / (input + cache_read + cache_write)` (output excluded), to one decimal place. A zero prompt-token denominator displays `N/A`. It is cumulative, not a guarantee that the first request misses. Completed prompt counts are validated stored prompts with completed responses, excluding known synthetic prompts; in compact panes, missing agent counts are zero and unavailable counts display `N/A`, while the detailed workflow-wide completed-turn summary remains in Recent Turns. Approximate input counts estimate user-input message counts, not token volume or completion status; failed or open/in-flight retained inputs may count regardless of outcome, while pending inbox rows are omitted because their version-dependent records cannot be reliably deduplicated. Workflow total and unattributed input counts are shown separately. Estimates can be incomplete or misattributed with missing/migrated history, synthetic messages, execution/tool-only activity, agent switching, or current-session fallbacks. Available but missing per-agent entries display zero; file mode or unavailable/corrupt data displays `N/A`.
+The dashboard cache-hit rate includes all prompt usage, including the first request, and is calculated as `100 × cache_read / (input + cache_read + cache_write)` (output excluded), to one decimal place. A zero prompt-token denominator displays `N/A`. It is cumulative, not a guarantee that the first request misses. Completed prompt counts are validated stored prompts with completed responses, excluding known synthetic prompts; in compact panes, missing agent counts are zero and unavailable counts display `N/A`, while the detailed workflow-wide completed-turn summary remains in Recent Turns. Approximate input counts estimate user-input message counts, not token volume or completion status; failed or open/in-flight retained inputs may count regardless of outcome, while pending inbox rows are omitted because their version-dependent records cannot be reliably deduplicated. Workflow total and unattributed input counts are shown separately. Estimates can be incomplete or misattributed with missing/migrated history, synthetic messages, execution/tool-only activity, agent switching, or current-session fallbacks. Available but missing per-agent entries display zero; unavailable or corrupt SQLite data displays `N/A`.
 
 [![Live Dashboard Screenshot](screenshots/live_dashboard.png)](screenshots/live_dashboard.png)
 
@@ -578,7 +571,7 @@ OpenCode Monitor searches for configuration files in this order:
 
 ### Data Source Configuration
 
-OpenCode Monitor supports both SQLite database (OpenCode v1.2.0+) and legacy JSON files (< v1.2.0).
+OpenCode Monitor supports the OpenCode v2 SQLite database at `~/.local/share/opencode/opencode.db` as its only session data source.
 
 #### Method 1: Edit Configuration File
 
@@ -586,10 +579,8 @@ Edit your `~/.config/ocmonitor/config.toml` file:
 
 ```toml
 [paths]
-# OpenCode v1.2.0+ SQLite database (preferred)
+# OpenCode v2 SQLite database
 database_file = "~/.local/share/opencode/opencode.db"
-# Legacy file storage (fallback for pre-v1.2.0)
-messages_dir = "~/.local/share/opencode/storage/message"
 # Directory for exports
 export_dir = "./my-exports"
 ```
@@ -600,9 +591,6 @@ export_dir = "./my-exports"
 # SQLite database path
 export OCMONITOR_DATABASE_FILE="/custom/path/to/opencode.db"
 
-# Legacy messages directory
-export OCMONITOR_MESSAGES_DIR="/custom/path/to/messages"
-
 # Use in commands
 ocmonitor sessions
 ```
@@ -610,12 +598,8 @@ ocmonitor sessions
 #### Method 3: Command Line Override
 
 ```bash
-# Force specific source
+# Select the OpenCode v2 SQLite source
 ocmonitor sessions --source sqlite
-ocmonitor sessions --source files
-
-# With legacy file path
-ocmonitor sessions --source files /custom/path/to/messages
 ```
 
 ### Full Configuration Options
@@ -626,10 +610,8 @@ Here's a complete `~/.config/ocmonitor/config.toml` with all available options:
 # OpenCode Monitor Configuration
 
 [paths]
-# OpenCode v1.2.0+ SQLite database (preferred)
+# OpenCode v2 SQLite database
 database_file = "~/.local/share/opencode/opencode.db"
-# Legacy path to OpenCode messages directory (< v1.2.0)
-messages_dir = "~/.local/share/opencode/storage/message"
 # Directory for exports
 export_dir = "./exports"
 
@@ -1389,10 +1371,10 @@ Check your current quota usage:
 
 ```bash
 # Show quota status in daily report
-ocmonitor daily ~/.local/share/opencode/storage/message --show-quotas
+ocmonitor daily ~/.local/share/opencode/opencode.db --show-quotas
 
 # Show quota status in model breakdown
-ocmonitor models ~/.local/share/opencode/storage/message --show-quotas
+ocmonitor models ~/.local/share/opencode/opencode.db --show-quotas
 ```
 
 
@@ -1434,53 +1416,53 @@ ocmonitor export sessions --source sqlite --format csv
 
 ```bash
 # Export daily breakdown
-ocmonitor export daily ~/.local/share/opencode/storage/message --format csv --output daily_usage.csv
+ocmonitor export daily ~/.local/share/opencode/opencode.db --format csv --output daily_usage.csv
 
 # Last 30 days
-ocmonitor export daily ~/.local/share/opencode/storage/message --days 30 --format json
+ocmonitor export daily ~/.local/share/opencode/opencode.db --days 30 --format json
 ```
 
 #### 3. Weekly Reports Export
 
 ```bash
 # Export weekly data
-ocmonitor export weekly ~/.local/share/opencode/storage/message --format csv --output weekly_report.csv
+ocmonitor export weekly ~/.local/share/opencode/opencode.db --format csv --output weekly_report.csv
 
 # Last 12 weeks
-ocmonitor export weekly ~/.local/share/opencode/storage/message --weeks 12 --format json
+ocmonitor export weekly ~/.local/share/opencode/opencode.db --weeks 12 --format json
 ```
 
 #### 4. Monthly Reports Export
 
 ```bash
 # Export monthly analysis
-ocmonitor export monthly ~/.local/share/opencode/storage/message --format csv --output monthly_analysis.csv
+ocmonitor export monthly ~/.local/share/opencode/opencode.db --format csv --output monthly_analysis.csv
 
 # Last 6 months
-ocmonitor export monthly ~/.local/share/opencode/storage/message --months 6 --format json
+ocmonitor export monthly ~/.local/share/opencode/opencode.db --months 6 --format json
 ```
 
 #### 5. Model Usage Export
 
 ```bash
 # Export model breakdown
-ocmonitor export models ~/.local/share/opencode/storage/message --format csv --output model_usage.csv
+ocmonitor export models ~/.local/share/opencode/opencode.db --format csv --output model_usage.csv
 
 # JSON format with metadata
-ocmonitor export models ~/.local/share/opencode/storage/message --format json --include-metadata
+ocmonitor export models ~/.local/share/opencode/opencode.db --format json --include-metadata
 ```
 
 #### 6. Project Usage Export
 
 ```bash
 # Export project breakdown
-ocmonitor export projects ~/.local/share/opencode/storage/message --format csv --output project_usage.csv
+ocmonitor export projects ~/.local/share/opencode/opencode.db --format csv --output project_usage.csv
 
 # JSON format with detailed metadata
-ocmonitor export projects ~/.local/share/opencode/storage/message --format json --include-metadata
+ocmonitor export projects ~/.local/share/opencode/opencode.db --format json --include-metadata
 
 # Filter by date range
-ocmonitor export projects ~/.local/share/opencode/storage/message --start-date 2024-01-01 --end-date 2024-01-31 --format csv
+ocmonitor export projects ~/.local/share/opencode/opencode.db --start-date 2024-01-01 --end-date 2024-01-31 --format csv
 ```
 
 ### Export Options
@@ -1502,7 +1484,7 @@ ocmonitor export projects ~/.local/share/opencode/storage/message --start-date 2
 ### CSV Export Example
 
 ```bash
-ocmonitor export sessions ~/.local/share/opencode/storage/message --format csv --output sessions.csv
+ocmonitor export sessions ~/.local/share/opencode/opencode.db --format csv --output sessions.csv
 ```
 
 **Generated CSV Structure:**
@@ -1515,7 +1497,7 @@ ses_20250118_120830,2025-01-18,12:08:30,12:53:38,45.13,claude-opus-4,4.32,18650,
 ### JSON Export Example
 
 ```bash
-ocmonitor export sessions ~/.local/share/opencode/storage/message --format json --output sessions.json --include-metadata
+ocmonitor export sessions ~/.local/share/opencode/opencode.db --format json --output sessions.json --include-metadata
 ```
 
 **Generated JSON Structure:**
@@ -1627,7 +1609,7 @@ ocmonitor config show
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
 📁 Paths:
-   Messages Directory: ~/.local/share/opencode/storage/message
+   Database File: ~/.local/share/opencode/opencode.db
    Export Directory: ./exports
 
 🎨 UI Settings:
@@ -1743,7 +1725,7 @@ Models Configuration:
    Status: ✅ Found
 
 Environment Overrides:
-   OCMONITOR_MESSAGES_DIR: not set
+   OCMONITOR_DATABASE_FILE: not set
    OCMONITOR_EXPORT_DIR: not set
 ```
 
@@ -1752,8 +1734,8 @@ Environment Overrides:
 You can override any configuration setting using environment variables:
 
 ```bash
-# Override messages directory
-export OCMONITOR_MESSAGES_DIR="/custom/path"
+# Override OpenCode v2 SQLite database path
+export OCMONITOR_DATABASE_FILE="/custom/path/opencode.db"
 
 # Override export format
 export OCMONITOR_EXPORT_FORMAT="json"
@@ -1856,9 +1838,9 @@ python3 -m pip install pydantic pydantic-core --no-cache-dir
 python3 -m pip install -r requirements.txt --force-reinstall --no-cache-dir
 ```
 
-#### 4. Messages Directory Not Found
+#### 4. OpenCode v2 SQLite Database Not Found
 
-**Problem:** `Messages directory not found` error
+**Problem:** OpenCode Monitor cannot find or open the OpenCode v2 SQLite database.
 
 **Solutions:**
 
@@ -1866,56 +1848,39 @@ python3 -m pip install -r requirements.txt --force-reinstall --no-cache-dir
 # Check if OpenCode is installed
 which opencode
 
-# Check default location
-ls -la ~/.local/share/opencode/storage/message
+# Check the default database location
+ls -la ~/.local/share/opencode/opencode.db
 
-# Find OpenCode data directory
-find ~ -name "opencode" -type d 2>/dev/null
-
-# Check OpenCode configuration
-opencode config list 2>/dev/null | grep storage
-
-# Set the messages directory by editing config.toml directly
+# Set the database location by editing config.toml directly
 $EDITOR ~/.config/ocmonitor/config.toml
 
 # Verify the configuration loads correctly
 ocmonitor config show
 ```
 
-#### 5. JSON Parsing Errors
+#### 5. SQLite Database Errors
 
-**Problem:** Errors when reading session files
+**Problem:** Errors when reading session data from SQLite.
 
 **Solutions:**
 
 ```bash
-# Check for corrupted session files
-find ~/.local/share/opencode/storage/message -name "*.json" -exec python3 -m json.tool {} \; > /dev/null
-
-# Find specific problematic files
-find ~/.local/share/opencode/storage/message -name "*.json" -print0 | while IFS= read -r -d '' file; do
-    python3 -m json.tool "$file" > /dev/null 2>&1 || echo "Invalid JSON: $file"
-done
-
-# Test with specific session
-ocmonitor session ~/.local/share/opencode/storage/message/problematic_session
+# Check the database integrity (requires the sqlite3 command-line utility)
+sqlite3 ~/.local/share/opencode/opencode.db 'PRAGMA integrity_check;'
 
 # Use verbose mode for debugging
-ocmonitor sessions ~/.local/share/opencode/storage/message --verbose
+ocmonitor sessions --source sqlite --verbose
 ```
 
 #### 6. Permission Errors
 
-**Problem:** Permission denied errors when accessing files
+**Problem:** Permission denied errors when accessing the SQLite database.
 
 **Solutions:**
 
 ```bash
-# Check file permissions
-ls -la ~/.local/share/opencode/storage/message
-
-# Fix permissions if needed
-chmod -R 755 ~/.local/share/opencode/storage/message
+# Check database file permissions
+ls -l ~/.local/share/opencode/opencode.db
 
 # Check if export directory is writable
 mkdir -p ./exports
@@ -1938,8 +1903,8 @@ ocmonitor config show
 # View current models.json
 cat models.json
 
-# Find unrecognized model names in your data
-grep -r "model.*:" ~/.local/share/opencode/storage/message | grep -v claude | grep -v grok | head -5
+# Review model names in session reports
+ocmonitor models
 
 # Add missing model to models.json
 # Edit models.json and add the new model configuration
@@ -1971,9 +1936,9 @@ ocmonitor export sessions --limit 5 --format csv
 df -h .
 ```
 
-#### 9. SQLite Database Not Found (OpenCode v1.2.0+)
+#### 9. SQLite Database Not Found
 
-**Problem:** Sessions not found after upgrading OpenCode to v1.2.0+
+**Problem:** Sessions are not found in the OpenCode v2 SQLite database.
 
 **Solutions:**
 
@@ -1981,20 +1946,14 @@ df -h .
 # Check if SQLite database exists
 ls -la ~/.local/share/opencode/opencode.db
 
-# Verify data source detection
-ocmonitor sessions --verbose
-
-# Force SQLite mode
+# Read sessions from the OpenCode v2 SQLite source
 ocmonitor sessions --source sqlite
-
-# Check for legacy files (pre-v1.2.0)
-ls -la ~/.local/share/opencode/storage/message/
 
 # Update the database location by editing config.toml directly
 $EDITOR ~/.config/ocmonitor/config.toml
 ```
 
-**Note:** OpenCode v1.2.0+ stores sessions in SQLite at `~/.local/share/opencode/opencode.db`. The tool automatically detects and prefers SQLite when available, falling back to legacy files only when SQLite is not found.
+**Note:** OpenCode v2 stores sessions in SQLite at `~/.local/share/opencode/opencode.db`. OpenCode v2 SQLite is the only supported session data source.
 
 ### Debug Mode
 
@@ -2002,11 +1961,11 @@ $EDITOR ~/.config/ocmonitor/config.toml
 
 ```bash
 # Run any command with verbose output
-ocmonitor sessions ~/.local/share/opencode/storage/message --verbose
+ocmonitor sessions --source sqlite --verbose
 
 # Set debug environment variable
 export OCMONITOR_DEBUG=1
-ocmonitor sessions ~/.local/share/opencode/storage/message
+ocmonitor sessions --source sqlite
 ```
 
 #### Collect System Information

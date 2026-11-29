@@ -10,6 +10,8 @@ Transform your OpenCode usage data into beautiful, actionable insights with comp
 
 **⚠️ Disclaimer** - This application is not affiliated with OpenCode AI. It is an independent community tool for monitoring OpenCode usage.
 
+**OpenCode v2 only** — this fork targets OpenCode v2 (SQLite `opencode.db`) exclusively. OpenCode v1 and legacy JSON-file storage are not supported; no fixes or compatibility work will be done for them.
+
 ---
 
 ## 🍴 About This Fork
@@ -54,9 +56,7 @@ This is a maintained fork of [Shlomob/ocmonitor-share](https://github.com/Shlomo
 - **🔗 Workflow Grouping** - Automatically groups main sessions with their sub-agent sessions (explore, etc.)
 
 ### 🗄️ Storage Support
-- **SQLite Database** - Native support for OpenCode v1.2.0+ SQLite format (`~/.local/share/opencode/opencode.db`)
-- **Legacy File Support** - Backwards compatible with pre-v1.2.0 JSON file storage
-- **Auto Detection** - Automatically detects and uses the appropriate storage backend
+- **OpenCode v2 SQLite** - Native support for `~/.local/share/opencode/opencode.db`
 - **Hierarchical Sessions** - Parent/sub-agent relationships from SQLite displayed as tree view
 
 ### 🎨 Beautiful User Interface
@@ -237,9 +237,8 @@ ocmonitor sessions
 # Sessions without grouping (flat list)
 ocmonitor sessions --no-group
 
-# Force a specific data source
-ocmonitor sessions --source sqlite   # Force SQLite (v1.2.0+)
-ocmonitor sessions --source files    # Force legacy file storage
+# Select the OpenCode v2 SQLite data source explicitly
+ocmonitor sessions --source sqlite
 
 # List detected agents and their types
 ocmonitor agents
@@ -298,9 +297,8 @@ ocmonitor live --pick --last 10
 # Pin live monitor to a specific workflow/session ID
 ocmonitor live --session-id ses_abc123
 
-# Force a specific data source
-ocmonitor live --source sqlite    # Force SQLite (v1.2.0+)
-ocmonitor live --source files     # Force legacy file storage
+# Select the OpenCode v2 SQLite data source explicitly
+ocmonitor live --source sqlite
 
 # Enable interactive switching while live monitor runs (experimental)
 ocmonitor live --interactive-switch
@@ -310,12 +308,12 @@ ocmonitor -s ses_abc123
 ocmonitor --session-id ses_abc123
 ```
 
-The root-level `-s` / `--session-id` shortcut opens the same live dashboard for the requested ID, enables interactive controls, uses the configured refresh interval, and keeps normal automatic data-source selection. Do not combine this root shortcut with a subcommand. On `ocmonitor live`, `-s` remains the independent alias for `--source`.
+The root-level `-s` / `--session-id` shortcut opens the same live dashboard for the requested ID, enables interactive controls, uses the configured refresh interval, and uses the configured SQLite database. Do not combine this root shortcut with a subcommand. On `ocmonitor live`, `-s` remains the independent alias for `--source`.
 
 If `--session-id` is pinned and the selected workflow is no longer active, live monitoring stops with a clear message.
 When both `--session-id` and `--pick` are supplied to `ocmonitor live`, `--session-id` takes precedence and `--pick` is ignored.
 
-Workflow discovery and the picker use metadata only. After selection, live monitoring loads message history for that workflow alone and refreshes its history and member sessions at each `--interval` (`-i`) tick. In file mode, session-directory metadata is cached: in-place JSON edits that do not change a directory's modification time may not update its grouping metadata until an explicit picker refresh. It stays on the selected workflow until you switch. The `--last N` option limits how many recent workflows are offered in the picker; it does not limit how many messages are loaded for the selected workflow. In interactive mode, `l` refreshes the picker list and `n`/`p` refresh the available-workflow metadata before switching. Historical reports are unchanged. Recent Turns currently lists up to 500 recent non-zero-token turns; its text previews may be shortened for display.
+Workflow discovery and the picker use metadata only. After selection, live monitoring loads message history for that workflow alone and refreshes its history and member sessions at each `--interval` (`-i`) tick. It stays on the selected workflow until you switch. The `--last N` option limits how many recent workflows are offered in the picker; it does not limit how many messages are loaded for the selected workflow. In interactive mode, `l` refreshes the picker list and `n`/`p` refresh the available-workflow metadata before switching. Historical reports are unchanged. Recent Turns currently lists up to 500 recent non-zero-token turns; its text previews may be shortened for display.
 
 **Features:**
 - 🔄 Auto-refreshing display with professional UI design
@@ -330,8 +328,8 @@ Workflow discovery and the picker use metadata only. After selection, live monit
 - 🔗 **Workflow Tracking** - Automatically tracks entire workflow including sub-agents (explore, etc.)
 - 🔧 **Tool Usage Stats** - Shows success rates for tools (bash, read, edit, etc.) with color-coded progress bars
 - 🔍 **Recent Turns Inspector** - Press `t` for a live-updating table of individual turns, cache indicators, per-turn pricing, and detailed turn views
-- 📊 **Completed Stored Prompts by Agent** - SQLite mode counts validated stored user prompts with completed responses, excluding known synthetic prompts. Compact counts appear in agent/model panes; file mode or ambiguous SQLite data shows `N/A`. The long workflow-wide summary remains in Recent Turns.
-- 📥 **Approximate Input Counts by Agent** - SQLite mode estimates user-input message counts per agent and shows the workflow total and unattributed count separately. File mode or unavailable/corrupt SQLite data shows `N/A`.
+- 📊 **Completed Stored Prompts by Agent** - Counts validated stored user prompts with completed responses, excluding known synthetic prompts. Compact counts appear in agent/model panes; ambiguous SQLite data shows `N/A`. The long workflow-wide summary remains in Recent Turns.
+- 📥 **Approximate Input Counts by Agent** - Estimates user-input message counts per agent and shows the workflow total and unattributed count separately. Unavailable or corrupt SQLite data shows `N/A`.
 - 🎮 **Interactive Controls** - `n`=next, `p`=prev, `l`=list, `t`=turns, `1..9`=jump, `q`=quit
 
 **Interactive Controls:**
@@ -349,7 +347,7 @@ Workflow discovery and the picker use metadata only. After selection, live monit
 
 Press `t` during live monitoring to inspect individual turns in the current workflow. The selected workflow's history is loaded without applying the picker's `--last` limit (the inspector displays up to 500 recent non-zero-token turns). On page 1, the table updates at the configured `--interval` (`-i`) so new turns appear automatically. While viewing later pages, automatic refresh pauses and preserves the current data and page; when you return to page 1, an overdue refresh runs on the next poll. This shows per-turn pricing, token breakdown, and duration. Text previews are shortened for display; the picker limit does not truncate the selected workflow's loaded message history.
 
-Completed-prompt counts remain separate from Recent Turns' completed-turn summary: they count validated stored prompts by the triggering message's agent, excluding known synthetic prompts, and do not guarantee direct human initiation. Approximate input counts estimate user-input message counts, not token volume or completion status; failed or open/in-flight retained inputs may count regardless of outcome, while pending inbox rows are omitted because their version-dependent records cannot be reliably deduplicated. The workflow total includes the separately displayed unattributed amount. Estimates can be incomplete or misattributed when history is missing or migrated, messages are synthetic, or activity is execution/tool-only; agent switching and current-session fallbacks make attribution approximate. Missing agent entries in available counts display zero; file mode or unavailable/corrupt data displays `N/A`. Cache-hit rates include all prompt usage, including the first request, and are calculated as `100 × cache_read / (input + cache_read + cache_write)` (output excluded), to one decimal place; no prompt tokens displays `N/A`. These are cumulative rates, not guarantees that the first request misses.
+Completed-prompt counts remain separate from Recent Turns' completed-turn summary: they count validated stored prompts by the triggering message's agent, excluding known synthetic prompts, and do not guarantee direct human initiation. Approximate input counts estimate user-input message counts, not token volume or completion status; failed or open/in-flight retained inputs may count regardless of outcome, while pending inbox rows are omitted because their version-dependent records cannot be reliably deduplicated. The workflow total includes the separately displayed unattributed amount. Estimates can be incomplete or misattributed when history is missing or migrated, messages are synthetic, or activity is execution/tool-only; agent switching and current-session fallbacks make attribution approximate. Missing agent entries in available counts display zero; unavailable or corrupt SQLite data displays `N/A`. Cache-hit rates include all prompt usage, including the first request, and are calculated as `100 × cache_read / (input + cache_read + cache_write)` (output excluded), to one decimal place; no prompt tokens displays `N/A`. These are cumulative rates, not guarantees that the first request misses.
 
 ```bash
 # Run from a source checkout, select a workflow, then press 't'
@@ -489,10 +487,8 @@ The tool is highly configurable through the `config.toml` file:
 
 ```toml
 [paths]
-# OpenCode v1.2.0+ SQLite database (preferred)
+# OpenCode v2 SQLite database
 database_file = "~/.local/share/opencode/opencode.db"
-# Legacy file storage (fallback)
-messages_dir = "~/.local/share/opencode/storage/message"
 export_dir = "./exports"
 
 [ui]

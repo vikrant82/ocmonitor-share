@@ -6,7 +6,9 @@ Get up and running with OpenCode Monitor in just a few minutes!
 
 - Python 3.7 or higher
 - pip package manager
-- OpenCode session data (stored in `~/.local/share/opencode/storage/message/`)
+- OpenCode v2 session data (SQLite database at `~/.local/share/opencode/opencode.db`)
+
+**OpenCode v2 only:** OpenCode v1 and legacy JSON-file storage are not supported.
 
 ## 🛠️ Installation
 

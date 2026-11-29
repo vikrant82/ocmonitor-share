@@ -5,6 +5,11 @@ All notable changes to OpenCode Monitor will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **OpenCode v2 only** — this project now targets OpenCode v2 exclusively; OpenCode v1 and legacy JSON-file storage are unsupported and documentation no longer describes them. Legacy code paths remain but receive no maintenance.
+
 ## [1.1.0] - 2026-11-29
 
 This release rolls up the previously unreleased 1.0.5 work (provider-aware pricing, below) with OpenCode v2 support, a local web session visualizer, and a substantially expanded live dashboard. The in-code version was 1.0.4 and never tagged; 1.1.0 supersedes both 1.0.4 and 1.0.5.
