@@ -209,3 +209,101 @@ def test_valid_workflow_with_no_completed_turns_returns_empty_mapping(turns_db):
     fixture.conn.commit()
 
     assert SQLiteProcessor.get_completed_turn_counts(["root"], path) == {}
+
+
+def test_input_counts_include_failed_inflight_and_reused_child_prompts(turns_db):
+    fixture, path = turns_db
+    fixture.session("root")
+    fixture.session("child", "root")
+    fixture.user("root", "u1", "build")
+    fixture.assistant("root", "a1", "u1")
+    fixture.user("root", "u2", "review")
+    fixture.assistant("root", "a2", "u2", "error", {"name": "failure"})
+    fixture.user("root", "u5", "review")
+    fixture.assistant("root", "a5", "u5", None, {"name": "Interrupted"})
+    fixture.user("child", "u3", "explore")
+    fixture.assistant("child", "a3", "u3", None)
+    fixture.user("child", "u4", "explore")
+    fixture.conn.commit()
+
+    assert SQLiteProcessor.get_input_counts(["root", "child", "child"], path) == {
+        "by_agent": {"build": 1, "review": 2, "explore": 2},
+        "unattributed": 0,
+        "total": 5,
+    }
+
+
+def test_input_counts_v1_exclude_synthetic_compaction_and_empty_include_files(turns_db):
+    fixture, path = turns_db
+    fixture.session("root")
+    fixture.user("root", "synthetic", synthetic=True)
+    fixture.message("root", "compact", {"role": "user", "agent": "build"})
+    fixture.part("root", "compact", {"type": "compaction", "auto": True})
+    fixture.part("root", "compact", {"type": "text", "text": "compaction instructions"})
+    fixture.message("root", "empty", {"role": "user", "agent": "build"})
+    fixture.part("root", "empty", {"type": "text", "text": "  "})
+    fixture.message("root", "file", {"role": "user", "agent": "review"})
+    fixture.part("root", "file", {"type": "file", "mime": "image/png", "url": "data:image/png;base64,AA=="})
+    fixture.message("root", "mixed", {"role": "user", "agent": "build"})
+    fixture.part("root", "mixed", {"type": "text", "text": "generated", "synthetic": True})
+    fixture.part("root", "mixed", {"type": "text", "text": "real"})
+    fixture.conn.commit()
+
+    assert SQLiteProcessor.get_input_counts(["root"], path) == {
+        "by_agent": {"review": 1, "build": 1}, "unattributed": 0, "total": 2
+    }
+
+
+def test_input_counts_v1_unrecognized_agent_does_not_hide_other_inputs(turns_db):
+    fixture, path = turns_db
+    fixture.session("root")
+    fixture.user("root", "known", "build")
+    fixture.user("root", "unknown", {"unexpected": "shape"})
+    fixture.conn.commit()
+
+    assert SQLiteProcessor.get_input_counts(["root"], path) == {
+        "by_agent": {"build": 1}, "unattributed": 1, "total": 2
+    }
+
+
+@pytest.mark.parametrize("data", ["{bad", '{"role": NaN}'])
+def test_input_counts_v1_return_none_for_corrupt_data(turns_db, data):
+    fixture, path = turns_db
+    fixture.session("root")
+    fixture.conn.execute("INSERT INTO message VALUES ('bad', 'root', 1, 1, ?)", (data,))
+    fixture.conn.commit()
+    assert SQLiteProcessor.get_input_counts(["root"], path) is None
+
+
+def test_input_counts_v1_replayed_overflow_prompt_is_unavailable(turns_db):
+    fixture, path = turns_db
+    fixture.session("root")
+    fixture.user("root", "original")
+    fixture.message("root", "compact", {"role": "user", "agent": "build"})
+    fixture.part("root", "compact", {"type": "compaction", "auto": True, "overflow": True})
+    fixture.user("root", "replay")
+    fixture.conn.commit()
+    assert SQLiteProcessor.get_input_counts(["root"], path) is None
+
+
+def test_input_counts_v1_overflow_without_later_user_keeps_original_input(turns_db):
+    fixture, path = turns_db
+    fixture.session("root")
+    fixture.user("root", "original")
+    fixture.message("root", "compact", {"role": "user", "agent": "build"})
+    fixture.part("root", "compact", {"type": "compaction", "auto": True, "overflow": True})
+    fixture.conn.commit()
+    assert SQLiteProcessor.get_input_counts(["root"], path) == {
+        "by_agent": {"build": 1}, "unattributed": 0, "total": 1
+    }
+
+
+def test_input_counts_empty_and_unavailable_sessions(turns_db):
+    fixture, path = turns_db
+    fixture.session("root")
+    fixture.conn.commit()
+    assert SQLiteProcessor.get_input_counts([], path) == {
+        "by_agent": {}, "unattributed": 0, "total": 0
+    }
+    assert SQLiteProcessor.get_input_counts(["missing"], path) is None
+    assert SQLiteProcessor.get_input_counts(["root"], path.parent / "missing.db") is None

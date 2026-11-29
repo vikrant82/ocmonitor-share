@@ -5,10 +5,10 @@ import os
 import warnings
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import toml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 def opencode_storage_path(path: Optional[str] = None) -> str:
@@ -18,6 +18,12 @@ def opencode_storage_path(path: Optional[str] = None) -> str:
     if path:
         parts.append(path)
     return os.path.join(*parts)
+
+
+def opencode_db_path() -> str:
+    """Return the default OpenCode SQLite database path."""
+    base = os.getenv("XDG_DATA_HOME") or "~/.local/share"
+    return os.path.join(base, "opencode", "opencode.db")
 
 
 def get_default_cache_path() -> str:
@@ -34,9 +40,9 @@ def _default_rates_cache_path() -> str:
 
 class PathsConfig(BaseModel):
     """Configuration for file paths."""
-    messages_dir: str = Field(default=opencode_storage_path("message"))
-    opencode_storage_dir: str = Field(default=opencode_storage_path())
-    database_file: str = Field(default="~/.local/share/opencode/opencode.db")
+    messages_dir: str = Field(default_factory=lambda: opencode_storage_path("message"))
+    opencode_storage_dir: str = Field(default_factory=opencode_storage_path)
+    database_file: str = Field(default_factory=opencode_db_path)
     export_dir: str = Field(default="./exports")
 
     @field_validator('messages_dir', 'opencode_storage_dir', 'database_file', 'export_dir')
@@ -130,14 +136,156 @@ class Config(BaseModel):
     currency: CurrencyConfig = Field(default_factory=CurrencyConfig)
 
 
+class ModelTierCondition(BaseModel):
+    """Threshold condition for a pricing tier."""
+
+    type: str = Field(default="context", description="Tier dimension (e.g. 'context')")
+    size: int = Field(ge=0, description="Strictly-greater-than token threshold")
+
+
+class ModelPricingTier(BaseModel):
+    """Context-window pricing tier override."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    input: Decimal = Field(description="Cost per 1M input tokens in this tier")
+    output: Decimal = Field(description="Cost per 1M output tokens in this tier")
+    cache_write: Decimal = Field(
+        default=Decimal("0.0"),
+        alias="cacheWrite",
+        description="Cost per 1M cache write tokens in this tier",
+    )
+    cache_read: Decimal = Field(
+        default=Decimal("0.0"),
+        alias="cacheRead",
+        description="Cost per 1M cache read tokens in this tier",
+    )
+    tier: ModelTierCondition = Field(description="Tier threshold condition")
+
+    @field_validator("cache_write", "cache_read", mode="before")
+    @classmethod
+    def _default_none_cache_rate(cls, v: Any) -> Any:
+        if v is None:
+            return Decimal("0.0")
+        return v
+
+
 class ModelPricing(BaseModel):
     """Model for pricing information."""
+    model_config = ConfigDict(populate_by_name=True)
+
     input: Decimal = Field(description="Cost per 1M input tokens")
     output: Decimal = Field(description="Cost per 1M output tokens")
     cache_write: Decimal = Field(alias="cacheWrite", description="Cost per 1M cache write tokens")
     cache_read: Decimal = Field(alias="cacheRead", description="Cost per 1M cache read tokens")
     context_window: int = Field(alias="contextWindow", description="Maximum context window size")
     session_quota: Decimal = Field(alias="sessionQuota", description="Maximum session cost quota")
+    tiers: List[ModelPricingTier] = Field(
+        default_factory=list,
+        description="Optional context-size pricing tiers",
+    )
+
+    def resolve_rates(self, context_tokens: int = 0) -> Tuple[Decimal, Decimal, Decimal, Decimal]:
+        """Resolve active (input, output, cache_write, cache_read) rates for context size.
+
+        Selects the highest-threshold context tier where ``context_tokens > tier.size``.
+        Falls back to base rates when no tier applies.
+        """
+        applicable_tier: Optional[ModelPricingTier] = None
+        for candidate in self.tiers:
+            if (
+                candidate.tier.type == "context"
+                and candidate.tier.size > 0
+                and context_tokens > candidate.tier.size
+            ):
+                if applicable_tier is None or candidate.tier.size > applicable_tier.tier.size:
+                    applicable_tier = candidate
+
+        if applicable_tier is not None:
+            return (
+                Decimal(str(applicable_tier.input)),
+                Decimal(str(applicable_tier.output)),
+                Decimal(str(applicable_tier.cache_write)),
+                Decimal(str(applicable_tier.cache_read)),
+            )
+
+        return (
+            Decimal(str(self.input)),
+            Decimal(str(self.output)),
+            Decimal(str(self.cache_write)),
+            Decimal(str(self.cache_read)),
+        )
+
+
+_RATE_OVERRIDE_KEYS = frozenset(
+    {
+        "input",
+        "output",
+        "cacheWrite",
+        "cacheRead",
+        "cache_write",
+        "cache_read",
+    }
+)
+
+_ALIAS_PAIRS = (
+    ("cacheWrite", "cache_write"),
+    ("cacheRead", "cache_read"),
+    ("contextWindow", "context_window"),
+    ("sessionQuota", "session_quota"),
+)
+
+
+def _clone_pricing_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep-copy a raw pricing entry dict (including nested tier dicts) without mutating inputs."""
+    copied = dict(entry)
+    if isinstance(copied.get("tiers"), list):
+        copied["tiers"] = [
+            {
+                **t,
+                **(
+                    {"tier": dict(t["tier"])}
+                    if isinstance(t.get("tier"), dict)
+                    else {}
+                ),
+            }
+            if isinstance(t, dict)
+            else t
+            for t in copied["tiers"]
+        ]
+    return copied
+
+
+def _overlay_pricing_entry(
+    base_entry: Dict[str, Any], override_entry: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Overlay a higher-precedence pricing dict onto an existing entry.
+
+    Precedence rules:
+    - When ``override_entry`` specifies any rate field (``input``, ``output``,
+      ``cacheWrite``/``cache_write``, ``cacheRead``/``cache_read``) and omits
+      ``tiers``, any inherited lower-precedence ``tiers`` are discarded so flat
+      rate overrides are not superseded above context thresholds.
+    - When ``override_entry`` explicitly specifies ``tiers`` (including ``[]``),
+      the explicit ``tiers`` list replaces any inherited ``tiers``.
+    - Metadata-only overrides (e.g. ``sessionQuota``, ``contextWindow``) without
+      rate fields or ``tiers`` retain inherited ``tiers``.
+    """
+    merged_entry = _clone_pricing_entry(base_entry)
+    override_copy = _clone_pricing_entry(override_entry)
+
+    has_rate_override = any(k in override_copy for k in _RATE_OVERRIDE_KEYS)
+    if has_rate_override and "tiers" not in override_copy:
+        merged_entry.pop("tiers", None)
+
+    for camel_key, snake_key in _ALIAS_PAIRS:
+        if snake_key in override_copy and camel_key not in override_copy:
+            merged_entry.pop(camel_key, None)
+        elif camel_key in override_copy and snake_key not in override_copy:
+            merged_entry.pop(snake_key, None)
+
+    merged_entry.update(override_copy)
+    return merged_entry
 
 
 def merge_model_prices(
@@ -151,6 +299,15 @@ def merge_model_prices(
     1. User override file (user_raw)
     2. Project/local models.json (local_raw)
     3. models.dev fallback (remote_raw) - fill-only
+
+    Tier override precedence:
+    - Higher-priority flat rate overrides (any of ``input``, ``output``,
+      ``cacheWrite``/``cache_write``, ``cacheRead``/``cache_read`` without ``tiers``)
+      discard lower-priority ``tiers`` so flat rate overrides apply at all context sizes.
+    - Explicit ``tiers`` (including ``[]``) replace lower-priority ``tiers``.
+    - Metadata-only overrides (such as ``sessionQuota`` or ``contextWindow``) retain
+      inherited ``tiers``.
+    - Input dictionaries are never mutated.
     
     Args:
         local_raw: Raw pricing dict from local models.json
@@ -160,28 +317,31 @@ def merge_model_prices(
     Returns:
         Merged raw pricing dict
     """
-    merged = {}
+    merged: Dict[str, Any] = {}
     
     # Start with remote data (lowest precedence - fill-only)
     if remote_raw:
         for model_name, model_data in remote_raw.items():
-            merged[model_name] = model_data.copy()
+            if isinstance(model_data, dict):
+                merged[model_name] = _clone_pricing_entry(model_data)
     
     # Overlay local data (middle precedence)
     for model_name, model_data in local_raw.items():
+        if not isinstance(model_data, dict):
+            continue
         if model_name in merged:
-            # Field-level merge: local overwrites remote for existing model
-            merged[model_name].update(model_data)
+            merged[model_name] = _overlay_pricing_entry(merged[model_name], model_data)
         else:
-            merged[model_name] = model_data.copy()
+            merged[model_name] = _clone_pricing_entry(model_data)
     
     # Overlay user data (highest precedence)
     for model_name, model_data in user_raw.items():
+        if not isinstance(model_data, dict):
+            continue
         if model_name in merged:
-            # Field-level merge: user overwrites everything for existing model
-            merged[model_name].update(model_data)
+            merged[model_name] = _overlay_pricing_entry(merged[model_name], model_data)
         else:
-            merged[model_name] = model_data.copy()
+            merged[model_name] = _clone_pricing_entry(model_data)
     
     return merged
 

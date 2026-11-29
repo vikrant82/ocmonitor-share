@@ -706,3 +706,129 @@ table_style = "minimal"
             manager = ConfigManager()
             assert manager.config_path == str(packaged_config)
             assert isinstance(manager.config, Config)
+
+
+class TestMergeModelPricesTierPrecedence:
+    """Behavioral tests for tier override precedence in merge_model_prices."""
+
+    def test_flat_rate_overrides_discard_inherited_tiers_while_metadata_and_explicit_tiers_preserve_contract(
+        self, tmp_path
+    ):
+        import copy
+        from ocmonitor.config import merge_model_prices
+        from ocmonitor.models.session import InteractionFile, TokenUsage
+
+        f = tmp_path / "inter_tier.json"
+        f.write_text("{}")
+
+        remote_raw = {
+            "github-copilot/claude-haiku-5.5": {
+                "input": 0.1,
+                "output": 0.5,
+                "cacheWrite": 0.125,
+                "cacheRead": 0.01,
+                "contextWindow": 1000000,
+                "sessionQuota": 0.0,
+                "tiers": [
+                    {
+                        "input": 0.5,
+                        "output": 2.5,
+                        "cache_read": 0.05,
+                        "cache_write": 0.625,
+                        "tier": {"type": "context", "size": 100000},
+                    }
+                ],
+            }
+        }
+        remote_snapshot = copy.deepcopy(remote_raw)
+
+        # 1. User flat 0-rate override without tiers must stay 0 even above 100k context threshold
+        user_zero_override = {
+            "github-copilot/claude-haiku-5.5": {
+                "input": 0.0,
+                "output": 0.0,
+                "cacheWrite": 0.0,
+                "cacheRead": 0.0,
+            }
+        }
+        user_zero_snapshot = copy.deepcopy(user_zero_override)
+        merged_zero = merge_model_prices(remote_raw, user_zero_override, {})
+        pricing_zero = {
+            k: ModelPricing(**v) for k, v in merged_zero.items()
+        }
+        above_threshold_inter = InteractionFile(
+            file_path=f,
+            session_id="ses_1",
+            model_id="claude-haiku-5.5",
+            provider_id="github-copilot",
+            tokens=TokenUsage(input=150000, output=10000, cache_read=20000, cache_write=10000),
+            raw_data={"cost": 0},
+        )
+        assert above_threshold_inter.calculate_cost(pricing_zero, force_recalculate=True) == Decimal("0.0")
+
+        # 2. Local partial flat rate override (including snake_case alias) over remote discards remote tiers
+        local_partial_override = {
+            "github-copilot/claude-haiku-5.5": {
+                "input": 0.2,
+                "cache_write": 0.25,
+            }
+        }
+        local_partial_snapshot = copy.deepcopy(local_partial_override)
+        merged_partial = merge_model_prices(local_partial_override, {}, remote_raw)
+        pricing_partial = {
+            k: ModelPricing(**v) for k, v in merged_partial.items()
+        }
+        # Uses overridden input=0.2, inherited base output=0.5, cacheRead=0.01, overridden cache_write=0.25 (NOT remote >100k tier)
+        # (150000*0.2 + 10000*0.5 + 20000*0.01 + 10000*0.25) / 1M = (30000 + 5000 + 200 + 2500)/1M = 0.0377
+        assert above_threshold_inter.calculate_cost(pricing_partial, force_recalculate=True) == Decimal("0.0377")
+
+        # 3. Metadata-only override (sessionQuota / contextWindow) retains inherited tiers
+        user_metadata_only = {
+            "github-copilot/claude-haiku-5.5": {
+                "sessionQuota": 12.5,
+            }
+        }
+        merged_meta = merge_model_prices(remote_raw, user_metadata_only, {})
+        pricing_meta = {
+            k: ModelPricing(**v) for k, v in merged_meta.items()
+        }
+        assert pricing_meta["github-copilot/claude-haiku-5.5"].session_quota == Decimal("12.5")
+        # Uses >100k tier (.5 / 2.5 / read .05 / write .625):
+        # (150000*0.5 + 10000*2.5 + 20000*0.05 + 10000*0.625) / 1M = (75000 + 25000 + 1000 + 6250)/1M = 0.10725
+        assert above_threshold_inter.calculate_cost(pricing_meta, force_recalculate=True) == Decimal("0.10725")
+
+        # 4. Explicit replacement tier (and explicit empty tiers=[]) is honored
+        user_replacement_tier = {
+            "github-copilot/claude-haiku-5.5": {
+                "input": 0.1,
+                "tiers": [
+                    {
+                        "input": 1.0,
+                        "output": 4.0,
+                        "cache_read": 0.1,
+                        "cache_write": 1.0,
+                        "tier": {"type": "context", "size": 120000},
+                    }
+                ],
+            }
+        }
+        merged_repl = merge_model_prices(remote_raw, user_replacement_tier, {})
+        pricing_repl = {
+            k: ModelPricing(**v) for k, v in merged_repl.items()
+        }
+        # (150000*1.0 + 10000*4.0 + 20000*0.1 + 10000*1.0) / 1M = (150000 + 40000 + 2000 + 10000)/1M = 0.202
+        assert above_threshold_inter.calculate_cost(pricing_repl, force_recalculate=True) == Decimal("0.202")
+
+        user_empty_tiers = {
+            "github-copilot/claude-haiku-5.5": {
+                "tiers": [],
+            }
+        }
+        merged_empty = merge_model_prices(remote_raw, user_empty_tiers, {})
+        assert merged_empty["github-copilot/claude-haiku-5.5"]["tiers"] == []
+
+        # 5. Source dictionaries are never mutated
+        assert remote_raw == remote_snapshot
+        assert user_zero_override == user_zero_snapshot
+        assert local_partial_override == local_partial_snapshot
+

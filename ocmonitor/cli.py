@@ -184,8 +184,19 @@ _REPORT_METHOD_MAP = {
 }
 
 
-@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.group(
+    invoke_without_command=True,
+    no_args_is_help=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 @click.version_option(version=get_version())
+@click.option(
+    "--session-id",
+    "-s",
+    "root_session_id",
+    type=str,
+    help="Open the live dashboard for a specific session/workflow ID",
+)
 @click.option(
     "--config", "-c", type=click.Path(exists=True), help="Path to configuration file"
 )
@@ -214,6 +225,7 @@ _REPORT_METHOD_MAP = {
 @click.pass_context
 def cli(
     ctx: click.Context,
+    root_session_id: Optional[str],
     config: Optional[str],
     theme: Optional[str],
     verbose: bool,
@@ -226,6 +238,17 @@ def cli(
     Monitor token usage, costs, and performance metrics from your OpenCode
     AI coding sessions with beautiful tables and real-time dashboards.
     """
+    if root_session_id is not None and not root_session_id.strip():
+        raise click.UsageError(
+            "Root --session-id must not be empty or whitespace.", ctx
+        )
+    if root_session_id is not None and ctx.invoked_subcommand is not None:
+        raise click.UsageError(
+            "Root --session-id cannot be combined with a subcommand.", ctx
+        )
+    if root_session_id is None and ctx.invoked_subcommand is None:
+        raise click.UsageError("Missing command.", ctx)
+
     # Initialize context object
     ctx.ensure_object(dict)
     ctx.obj["verbose"] = verbose
@@ -297,6 +320,11 @@ def cli(
         if verbose:
             click.echo(f"Details: {str(e)}", err=True)
         ctx.exit(1)
+
+    if root_session_id is not None:
+        return ctx.invoke(
+            live, session_id=root_session_id, interactive_switch=True
+        )
 
 
 @cli.command()
@@ -459,6 +487,8 @@ def _prompt_workflow_selection(
     console,
     config,
     last: Optional[int] = None,
+    exclude: tuple[str, ...] = (),
+    no_eval: bool = False,
 ) -> tuple[Optional[str], str]:
     """Prompt user to select a workflow for monitoring.
 
@@ -474,6 +504,8 @@ def _prompt_workflow_selection(
         console: Rich console instance
         config: Configuration instance
         last: Limit number of workflows shown in picker (most recent N only)
+        exclude: Substrings to exclude from picker by title or project
+        no_eval: Exclude eval-harness and numeric-project workflows
 
     Returns:
         Tuple of (selected_session_id, mode) where mode is "sqlite", "files",
@@ -484,7 +516,9 @@ def _prompt_workflow_selection(
 
     if use_sqlite and sqlite_available:
         if pick and not selected_session_id:
-            selected_session_id = live_monitor.pick_sqlite_workflow(last=last)
+            selected_session_id = live_monitor.pick_sqlite_workflow(
+                last=last, exclude=exclude, exclude_eval=no_eval
+            )
             if not selected_session_id:
                 console.print(
                     "[status.warning]No workflow selected. Exiting.[/status.warning]"
@@ -497,7 +531,9 @@ def _prompt_workflow_selection(
             path = config.paths.messages_dir
         if pick and not selected_session_id:
             assert path is not None
-            selected_session_id = live_monitor.pick_file_workflow(path, last=last)
+            selected_session_id = live_monitor.pick_file_workflow(
+                path, last=last, exclude=exclude, exclude_eval=no_eval
+            )
             if not selected_session_id:
                 console.print(
                     "[status.warning]No workflow selected. Exiting.[/status.warning]"
@@ -566,6 +602,17 @@ def _display_validation_results(console, validation: dict, ctx) -> bool:
     default=None,
     help="Limit the number of workflows shown in the picker (most recent N only)",
 )
+@click.option(
+    "--exclude",
+    "-x",
+    multiple=True,
+    help="Exclude workflows whose title or project contains TEXT (case-insensitive, repeatable)",
+)
+@click.option(
+    "--no-eval",
+    is_flag=True,
+    help='Exclude eval-harness sessions (title/project contains "eval-harness" or numeric project name)',
+)
 @click.pass_context
 def live(
     ctx: click.Context,
@@ -577,6 +624,8 @@ def live(
     interactive_switch: bool,
     source: str,
     last: Optional[int],
+    exclude: tuple[str, ...],
+    no_eval: bool,
 ):
     """Start live dashboard for monitoring the current workflow.
 
@@ -624,6 +673,8 @@ def live(
             console,
             config,
             last=last,
+            exclude=exclude,
+            no_eval=no_eval,
         )
 
         if mode == "":
@@ -697,7 +748,7 @@ def live(
     default="table",
     help="Output format",
 )
-@click.option("--breakdown", is_flag=True, help="Show per-model breakdown")
+@click.option("--breakdown", "-b", is_flag=True, help="Show per-model breakdown")
 @click.option(
     "--recalculate",
     is_flag=True,
@@ -881,7 +932,7 @@ def weekly(
     default="table",
     help="Output format",
 )
-@click.option("--breakdown", is_flag=True, help="Show per-model breakdown")
+@click.option("--breakdown", "-b", is_flag=True, help="Show per-model breakdown")
 @click.option(
     "--recalculate",
     is_flag=True,
@@ -1376,6 +1427,79 @@ def agents(ctx: click.Context):
 
         console.print()
         console.print(f"[dim]Agent definitions from: {registry.agents_dir}[/dim]")
+
+
+@cli.command()
+@click.option("--port", type=int, default=8765, show_default=True, help="Port to bind")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Host to bind")
+@click.option("--session", "session_id", default=None, help="Initial root session ID to open")
+@click.option(
+    "--poll-ms",
+    type=click.IntRange(min=250),
+    default=750,
+    show_default=True,
+    help="Live polling interval in milliseconds (min 250)",
+)
+@click.option("--no-open", is_flag=True, help="Do not auto-open a browser tab")
+@click.option("--db", "db_path", type=click.Path(path_type=Path), default=None, help="Override opencode.db path")
+@click.option(
+    "--peers-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Override ~/.local/share/opencode/agent-pair directory",
+)
+@click.option(
+    "--agy-brain-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Override ~/.gemini/antigravity/brain directory",
+)
+@click.pass_context
+def web(
+    ctx: click.Context,
+    port: int,
+    host: str,
+    session_id: Optional[str],
+    poll_ms: int,
+    no_open: bool,
+    db_path: Optional[Path],
+    peers_dir: Optional[Path],
+    agy_brain_dir: Optional[Path],
+):
+    """Start the local session visualizer (requires the ``web`` extra).
+
+    Serves a read-only live/historical view of OpenCode sessions, subagents,
+    OpenCode peers and Antigravity peers at http://HOST:PORT.
+    """
+    with cli_error_context(ctx, "starting web visualizer"):
+        try:
+            import uvicorn
+
+            from .web.app import create_app
+            from .web.graph_builder import SessionGraphBuilder
+        except ImportError as exc:
+            raise click.ClickException(
+                f"Web dependencies missing ({exc}). Install with: pip install 'opencode-monitor[web]'"
+            )
+        from .utils.sqlite_utils import SQLiteProcessor
+
+        resolved_db = SQLiteProcessor.find_database_path(db_path)
+        if resolved_db is None:
+            raise click.ClickException("OpenCode database (opencode.db) not found; use --db PATH")
+        builder = SessionGraphBuilder(
+            db_path=resolved_db, peers_dir=peers_dir, agy_brain_dir=agy_brain_dir
+        )
+        app = create_app(builder, poll_ms=poll_ms, initial_session=session_id)
+        url = f"http://{host}:{port}/"
+        if session_id:
+            url += f"?session={session_id}"
+        click.echo(f"OpenCode session visualizer: {url}  (db: {resolved_db})")
+        if not no_open:
+            import threading
+            import webbrowser
+
+            threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+        uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
 def main():

@@ -304,7 +304,13 @@ ocmonitor live --source files     # Force legacy file storage
 
 # Enable interactive switching while live monitor runs (experimental)
 ocmonitor live --interactive-switch
+
+# Root shortcut: pin a workflow and enable interactive controls
+ocmonitor -s ses_abc123
+ocmonitor --session-id ses_abc123
 ```
+
+The root-level `-s` / `--session-id` shortcut opens the same live dashboard for the requested ID, enables interactive controls, uses the configured refresh interval, and keeps normal automatic data-source selection. Do not combine this root shortcut with a subcommand. On `ocmonitor live`, `-s` remains the independent alias for `--source`.
 
 If `--session-id` is pinned and the selected workflow is no longer active, live monitoring stops with a clear message.
 When both `--session-id` and `--pick` are supplied to `ocmonitor live`, `--session-id` takes precedence and `--pick` is ignored.
@@ -316,7 +322,7 @@ Workflow discovery and the picker use metadata only. After selection, live monit
 - 📊 Real-time cost tracking with progress indicators
 - ⏱️ Live session duration with 5-hour progress bar
 - 📈 Token usage updates and context window monitoring; the Tokens pane shows the cumulative cache-hit rate for the session, or the combined workflow when sub-agents are included
-- 📊 Compact per-agent/model metrics show `Completed prompts: 16 | Cache Hit: 97.0%`; each model pane for an agent repeats that agent's cumulative cache rate across models and workflow sessions
+- 📊 Compact per-agent/model metrics show `Completed prompts: 16 | Cache Hit: 97.0% | Inputs (approx): 1,234`; each agent's input estimate and cumulative cache rate repeat across its model panes
 - 🚀 **Output Rate** - Rolling 5-minute window showing output tokens per second
 - 🚦 Color-coded status indicators and time alerts
 - 📂 Project name display for better context
@@ -325,6 +331,7 @@ Workflow discovery and the picker use metadata only. After selection, live monit
 - 🔧 **Tool Usage Stats** - Shows success rates for tools (bash, read, edit, etc.) with color-coded progress bars
 - 🔍 **Recent Turns Inspector** - Press `t` for a live-updating table of individual turns, cache indicators, per-turn pricing, and detailed turn views
 - 📊 **Completed Stored Prompts by Agent** - SQLite mode counts validated stored user prompts with completed responses, excluding known synthetic prompts. Compact counts appear in agent/model panes; file mode or ambiguous SQLite data shows `N/A`. The long workflow-wide summary remains in Recent Turns.
+- 📥 **Approximate Input Counts by Agent** - SQLite mode estimates user-input message counts per agent and shows the workflow total and unattributed count separately. File mode or unavailable/corrupt SQLite data shows `N/A`.
 - 🎮 **Interactive Controls** - `n`=next, `p`=prev, `l`=list, `t`=turns, `1..9`=jump, `q`=quit
 
 **Interactive Controls:**
@@ -342,7 +349,7 @@ Workflow discovery and the picker use metadata only. After selection, live monit
 
 Press `t` during live monitoring to inspect individual turns in the current workflow. The selected workflow's history is loaded without applying the picker's `--last` limit (the inspector displays up to 500 recent non-zero-token turns). On page 1, the table updates at the configured `--interval` (`-i`) so new turns appear automatically. While viewing later pages, automatic refresh pauses and preserves the current data and page; when you return to page 1, an overdue refresh runs on the next poll. This shows per-turn pricing, token breakdown, and duration. Text previews are shortened for display; the picker limit does not truncate the selected workflow's loaded message history.
 
-The dashboard and Recent Turns report completed stored prompts by the triggering message's agent when the database history passes validation. This is a count of stored prompts, not a guarantee that each was directly initiated by a human. Known synthetic prompts are excluded; in compact panes, missing agent counts are zero and unavailable counts display `N/A`. Cache-hit rates include all prompt usage, including the first request, and are calculated as `100 × cache_read / (input + cache_read + cache_write)` (output excluded), to one decimal place; no prompt tokens displays `N/A`. These are cumulative rates, not guarantees that the first request misses.
+Completed-prompt counts remain separate from Recent Turns' completed-turn summary: they count validated stored prompts by the triggering message's agent, excluding known synthetic prompts, and do not guarantee direct human initiation. Approximate input counts estimate user-input message counts, not token volume or completion status; failed or open/in-flight retained inputs may count regardless of outcome, while pending inbox rows are omitted because their version-dependent records cannot be reliably deduplicated. The workflow total includes the separately displayed unattributed amount. Estimates can be incomplete or misattributed when history is missing or migrated, messages are synthetic, or activity is execution/tool-only; agent switching and current-session fallbacks make attribution approximate. Missing agent entries in available counts display zero; file mode or unavailable/corrupt data displays `N/A`. Cache-hit rates include all prompt usage, including the first request, and are calculated as `100 × cache_read / (input + cache_read + cache_write)` (output excluded), to one decimal place; no prompt tokens displays `N/A`. These are cumulative rates, not guarantees that the first request misses.
 
 ```bash
 # Run from a source checkout, select a workflow, then press 't'
@@ -355,7 +362,7 @@ ocmonitor live --pick -i 1 --last 50
 - Paginated display (e.g., "page 1/4, 154 turns")
 - Columns: #, When, Agent, Model, Input, Output, Cache Read, Cache Write, Turn Tokens, Cache, Cost, Duration, Preview
 - `MISS` rows are highlighted.
-- Filter the list by exact agent name with `b` (build), `x` (bash-executor), `l` (lite-worker), `r` (reviewer), or `e` (explore). Matching is case-insensitive; the same key clears the filter, and another filter key switches it. Filtered turn numbers refer to the filtered list. Filters persist across refresh, and an empty match shows an empty list with the active filter.
+- Filter the list by exact agent name with `b` (build, build_oc_peers, or build_peer), `x` (bash-executor), `l` (lite-worker), `L` (lite-reviewer, uppercase), `r` (reviewer), `e` (explore), `i` (implementer), `o` (oracle), or `P` (plan, uppercase). Matching is case-insensitive; the same key clears the filter, and another filter key switches it. Filtered turn numbers refer to the filtered list. Filters persist across refresh, and an empty match shows an empty list with the active filter.
 - Press `n`/`p` to navigate pages, uppercase `R` to refresh immediately (including from a later page, returning to page 1), a number followed by Enter to select a turn, or `q`/`back` to return to the live dashboard. Automatic refresh only runs on page 1. The completed-prompt count above the table remains workflow-wide even while turns are filtered.
 
 **Turn Detail View:**
@@ -714,3 +721,14 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ---
 
 *Built with ❤️ for the OpenCode community*
+
+## Web Session Visualizer
+
+Install the optional web dependencies, then run `ocmonitor web` to open the local, read-only session visualizer:
+
+```bash
+pip install "opencode-monitor[web]"
+ocmonitor web
+```
+
+The server binds to `127.0.0.1:8765` by default. Use `--port`, `--host`, `--session <root-id>`, `--poll-ms`, `--db`, `--peers-dir`, or `--agy-brain-dir` to configure the initial view and data sources; `--no-open` leaves the browser closed. The prebuilt UI is bundled with the Python package, so Node.js or Bun is not needed to run it. To rebuild the UI from a checkout, run `cd frontend && bun install && bun run build`.
